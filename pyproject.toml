@@ -1,0 +1,28 @@
+[project]
+name = "bdc-portal-db-loader"
+version = "0.1.0"
+description = "Sets up the BDC portal databases and loads harmonized release data into them"
+readme = "README.md"
+authors = [
+    { name = "Shahim Essaid", email = "shahim@essaid.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "psycopg[binary]>=3.2",
+    "typer>=0.29.3",
+]
+
+[project.scripts]
+db-loader = "bdc_portal_db_loader:main"
+
+[build-system]
+requires = ["uv_build>=0.12.24,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
