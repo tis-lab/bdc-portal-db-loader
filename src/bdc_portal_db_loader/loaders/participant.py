@@ -1,5 +1,5 @@
-"""load-participant: Participant records into hm.participant_ordinal, hm.participant_attribute
-and hm.group_range of bdc_dp_hm_index.
+"""load-participant: Participant and Demography records into hm.participant_ordinal,
+hm.participant_attribute and hm.group_range of bdc_dp_hm_index.
 
 What the load does
 ------------------
@@ -18,6 +18,13 @@ The mapping is in SQL (constants below)
 - INSERT_ATTRIBUTES adds a participant_attribute row per participant, its ordinal looked up
   by participant id.
 - ORDER_BY_CONSENT_GROUP and RESTORE_ORDINAL_SIGN renumber each study into consent-group order.
+- MERGE_DEMOGRAPHY then merges each study's Demography lines (BDC-HM class Demography:
+  associated_participant, sex, ethnicity, race) into the participants' attribute rows. The
+  values are stored as given (CURIEs such as OMOP:8507), not validated. A participant may
+  have several Demography records: race is the union of their values; sex and ethnicity
+  are kept when the records agree and are NULL when they disagree. A disagreement is held
+  as CONFLICT until RESOLVE_DEMOGRAPHY_CONFLICTS turns it into NULL, in the same
+  transaction, so it is never committed.
 - INSERT_GROUP_RANGES records each consent group's ordinal range.
 - STUDY_SUMMARY reports what was loaded.
 
@@ -38,6 +45,10 @@ Logic done in Python, not in SQL (review here)
 - Only the lines whose participant row was inserted are sent to INSERT_ATTRIBUTES. If it
   inserts fewer rows than lines, Python raises so that the batch is retried line by line
   and the missing participant is logged.
+- Demography lines are sent in batches too, after all participants are loaded. If
+  MERGE_DEMOGRAPHY matches fewer lines than it was sent (a line names no participant of
+  the study, or isn't JSON), Python raises so the batch is retried line by line and the
+  unmatched line is logged.
 - Counting lines and rejections per study for the summary.
 
 Memory use does not depend on file size: files are streamed, and one batch is held at a time.
@@ -54,10 +65,13 @@ from typing import Any
 
 import psycopg
 
+from bdc_portal_db_loader.errors import LoaderError
 from bdc_portal_db_loader.loaders.common import (
+    Line,
     error_details,
     insert_with_fallback,
     lock_release,
+    log_line_failure,
     reset_release,
 )
 from bdc_portal_db_loader.runlog import RunLog
@@ -67,7 +81,6 @@ from bdc_portal_db_loader.settings import (
     ConnectionSettings,
 )
 from bdc_portal_db_loader.sources import (
-    SourceFile,
     find_class_files,
     read_lines,
     resolve_release,
@@ -76,7 +89,7 @@ from bdc_portal_db_loader.sources import (
 log = logging.getLogger(__name__)
 
 CLASS_NAME = "Participant"
-SCHEMA = "hm"
+DEMOGRAPHY_CLASS_NAME = "Demography"
 
 # ---------------------------------------------------------------------------------------
 # SQL
@@ -127,7 +140,7 @@ CROSS JOIN LATERAL (
 # The same lines (only those whose participant was inserted) -> hm.participant_attribute.
 # The ordinal is looked up by participant id, so it always matches participant_ordinal.
 # The participant id expression must match INSERT_PARTICIPANTS'.
-# Sex, ethnicity, race and the baseline columns stay NULL until Demography is loaded.
+# Sex, ethnicity and race are filled in later by MERGE_DEMOGRAPHY; the baseline columns stay NULL.
 INSERT_ATTRIBUTES = """
 WITH source AS (
   SELECT line.text::jsonb AS record
@@ -142,6 +155,96 @@ FROM source
 JOIN hm.participant_ordinal AS po
   ON  po.release        = %(release)s
   AND po.participant_id = coalesce(nullif(source.record ->> 'id', ''), 'N/A')
+"""
+
+# Held in sex or ethnicity while a load runs, when a participant's Demography records
+# disagree; RESOLVE_DEMOGRAPHY_CONFLICTS makes it NULL before the commit. It is not a CURIE,
+# so it can't be mistaken for a value.
+CONFLICT = "<conflict>"
+
+# One batch of a study's Demography lines -> its participants' hm.participant_attribute rows.
+# Parameters: %(release)s, %(study)s, %(lines)s as above, %(conflict)s CONFLICT.
+# associated_participant is the participant's id (or an object with an id), looked up in the
+# same study. Within the batch, then against what earlier batches wrote:
+#   sex, ethnicity: the value when all records that have one agree, else CONFLICT;
+#   race (a list, or a single value): the union, sorted, without duplicates.
+# Returns how many lines were sent and how many matched a participant.
+MERGE_DEMOGRAPHY = """
+WITH source AS (
+  SELECT line.text::jsonb AS record                 -- a line that isn't JSON fails here
+  FROM unnest(%(lines)s::text[]) AS line (text)
+),
+matched AS (
+  SELECT pa.ordinal, source.record
+  FROM source
+  JOIN hm.participant_ordinal AS po
+    ON  po.release           = %(release)s
+    AND po.research_study_id = %(study)s
+    AND po.participant_id    = CASE jsonb_typeof(source.record -> 'associated_participant')
+                                 WHEN 'string' THEN source.record ->> 'associated_participant'
+                                 WHEN 'object' THEN source.record -> 'associated_participant' ->> 'id'
+                               END
+  JOIN hm.participant_attribute AS pa
+    ON  pa.release = po.release
+    AND pa.ordinal = po.ordinal
+),
+batch AS (
+  SELECT ordinal,
+         CASE WHEN count(DISTINCT nullif(record ->> 'sex', '')) > 1 THEN %(conflict)s
+              ELSE min(nullif(record ->> 'sex', '')) END       AS sex,
+         CASE WHEN count(DISTINCT nullif(record ->> 'ethnicity', '')) > 1 THEN %(conflict)s
+              ELSE min(nullif(record ->> 'ethnicity', '')) END AS ethnicity
+  FROM matched
+  GROUP BY ordinal
+),
+races AS (
+  SELECT matched.ordinal,
+         array_agg(DISTINCT race.value COLLATE "C" ORDER BY race.value COLLATE "C") AS race
+  FROM matched
+  CROSS JOIN LATERAL jsonb_array_elements_text(
+    CASE jsonb_typeof(matched.record -> 'race')
+      WHEN 'array'  THEN matched.record -> 'race'
+      WHEN 'string' THEN jsonb_build_array(matched.record -> 'race')
+      ELSE '[]'::jsonb
+    END) AS race (value)
+  WHERE race.value <> ''
+  GROUP BY matched.ordinal
+),
+updated AS (
+  UPDATE hm.participant_attribute AS pa
+  SET sex       = CASE WHEN pa.sex IS NULL OR pa.sex = batch.sex THEN batch.sex
+                       WHEN batch.sex IS NULL THEN pa.sex
+                       ELSE %(conflict)s END,
+      ethnicity = CASE WHEN pa.ethnicity IS NULL OR pa.ethnicity = batch.ethnicity THEN batch.ethnicity
+                       WHEN batch.ethnicity IS NULL THEN pa.ethnicity
+                       ELSE %(conflict)s END,
+      race      = CASE WHEN races.race IS NULL THEN pa.race
+                       ELSE ARRAY(SELECT DISTINCT r.value COLLATE "C"
+                                  FROM unnest(coalesce(pa.race, '{}') || races.race) AS r (value)
+                                  ORDER BY 1) END
+  FROM batch
+  LEFT JOIN races USING (ordinal)
+  WHERE pa.release = %(release)s
+    AND pa.ordinal = batch.ordinal
+  RETURNING pa.ordinal
+)
+SELECT (SELECT count(*) FROM source)  AS lines,
+       (SELECT count(*) FROM matched) AS matched,
+       (SELECT count(*) FROM updated) AS participants
+"""
+
+# Disagreeing Demography records leave NULL: CONFLICT is never committed.
+# Returns the study and id of each participant whose records disagreed.
+RESOLVE_DEMOGRAPHY_CONFLICTS = """
+UPDATE hm.participant_attribute AS pa
+SET sex       = nullif(pa.sex, %(conflict)s),
+    ethnicity = nullif(pa.ethnicity, %(conflict)s)
+FROM hm.participant_ordinal AS po
+WHERE pa.release = %(release)s
+  AND (pa.sex = %(conflict)s OR pa.ethnicity = %(conflict)s)
+  AND po.release = pa.release
+  AND po.ordinal = pa.ordinal
+RETURNING po.research_study_id, po.participant_id
 """
 
 # Renumber each study into consent-group order (file order kept within a group), so
@@ -216,6 +319,8 @@ STUDY_SUMMARY = """
 SELECT po.research_study_id,
        count(*)                          AS participants,
        count(pa.ordinal)                 AS attributes,
+       count(*) FILTER (WHERE pa.sex IS NOT NULL OR pa.ethnicity IS NOT NULL
+                           OR pa.race IS NOT NULL) AS with_demography,
        min(po.ordinal)                   AS first_ordinal,
        max(po.ordinal)                   AS last_ordinal,
        count(DISTINCT po.consent_group)  AS consent_groups
@@ -241,13 +346,17 @@ class StudyCounts:
     participants_failed: int = 0
     attributes: int = 0
     attributes_failed: int = 0
+    demography_lines: int = 0
+    demography_failed: int = 0
+    with_demography: int = 0
+    demography_conflicts: int = 0
     first_ordinal: int | None = None
     last_ordinal: int | None = None
     consent_groups: int = 0
 
     @property
     def failures(self) -> int:
-        return self.participants_failed + self.attributes_failed
+        return self.participants_failed + self.attributes_failed + self.demography_failed
 
 
 @dataclass
@@ -280,13 +389,6 @@ class ParticipantLoadResult:
         }
 
 
-@dataclass(frozen=True)
-class _Line:
-    file: SourceFile
-    number: int
-    text: str
-
-
 class _StudyWriter:
     """Sends one study's lines in batches: participants first, then their attributes."""
 
@@ -298,9 +400,9 @@ class _StudyWriter:
         self.run_log = run_log
         self.batch_size = batch_size
         self.counts = counts
-        self.pending: list[_Line] = []
+        self.pending: list[Line] = []
 
-    def add(self, line: _Line) -> None:
+    def add(self, line: Line) -> None:
         self.counts.lines += 1
         self.pending.append(line)
         if len(self.pending) >= self.batch_size:
@@ -311,13 +413,13 @@ class _StudyWriter:
         inserted = insert_with_fallback(self.conn, lines, self._insert_participants, self._participant_failed)
         insert_with_fallback(self.conn, inserted, self._insert_attributes, self._attribute_failed)
 
-    def _insert_participants(self, lines: Sequence[_Line]) -> None:
+    def _insert_participants(self, lines: Sequence[Line]) -> None:
         self.conn.execute(
             INSERT_PARTICIPANTS,
             {"release": self.release, "study": self.study, "lines": [line.text for line in lines]},
         )
 
-    def _insert_attributes(self, lines: Sequence[_Line]) -> None:
+    def _insert_attributes(self, lines: Sequence[Line]) -> None:
         cur = self.conn.execute(INSERT_ATTRIBUTES, {"release": self.release, "lines": [line.text for line in lines]})
         if cur.rowcount != len(lines):
             # A participant id didn't match: reject, so the batch is retried line by line.
@@ -325,49 +427,85 @@ class _StudyWriter:
                 f"hm.participant_ordinal has no row for this participant in release {self.release}"
             )
 
-    def _participant_failed(self, line: _Line, e: psycopg.Error) -> None:
+    def _participant_failed(self, line: Line, e: psycopg.Error) -> None:
         self.counts.participants_failed += 1
         self._log_failure("participant_ordinal", line, e)
 
-    def _attribute_failed(self, line: _Line, e: psycopg.Error) -> None:
+    def _attribute_failed(self, line: Line, e: psycopg.Error) -> None:
         self.counts.attributes_failed += 1
         self._log_failure("participant_attribute", line, e)
 
-    def _log_failure(self, table: str, line: _Line, e: psycopg.Error) -> None:
-        self.run_log.record_failure(
-            HM_INDEX_DB,
-            SCHEMA,
-            table,
-            {
-                "release": self.release,
-                "study": self.study,
-                "file": str(line.file.path),
-                "line": line.number,
-                **error_details(e),
-                "text": line.text,
-            },
-        )
+    def _log_failure(self, table: str, line: Line, e: psycopg.Error) -> None:
+        log_line_failure(self.run_log, self.release, self.study, table, line, error_details(e))
+
+
+class _DemographyWriter:
+    """Sends one study's Demography lines in batches to MERGE_DEMOGRAPHY."""
+
+    def __init__(self, conn: psycopg.Connection, release: str, study: str, run_log: RunLog,
+                 batch_size: int, counts: StudyCounts) -> None:
+        self.conn = conn
+        self.release = release
+        self.study = study
+        self.run_log = run_log
+        self.batch_size = batch_size
+        self.counts = counts
+        self.pending: list[Line] = []
+
+    def add(self, line: Line) -> None:
+        self.counts.demography_lines += 1
+        self.pending.append(line)
+        if len(self.pending) >= self.batch_size:
+            self.flush()
+
+    def flush(self) -> None:
+        lines, self.pending = self.pending, []
+        insert_with_fallback(self.conn, lines, self._merge, self._failed)
+
+    def _merge(self, lines: Sequence[Line]) -> None:
+        params = {"release": self.release, "study": self.study, "conflict": CONFLICT,
+                  "lines": [line.text for line in lines]}
+        sent, matched, _ = self.conn.execute(MERGE_DEMOGRAPHY, params).fetchone()
+        if matched != sent:
+            # A line named no participant of the study: reject, so the batch is retried line by line.
+            raise psycopg.errors.NoDataFound(
+                f"associated_participant is not a participant of study {self.study} in release {self.release}"
+            )
+
+    def _failed(self, line: Line, e: psycopg.Error) -> None:
+        self.counts.demography_failed += 1
+        log_line_failure(self.run_log, self.release, self.study, "participant_attribute", line, error_details(e))
 
 
 def load_participants(
     settings: ConnectionSettings,
-    data_dir: str | Path,
+    release_dir: str | Path,
     log_dir: str | Path,
     *,
-    release: str | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     command: str = "load-participant",
 ) -> ParticipantLoadResult:
-    """Load the release's Participant files. Returns counts; rejected records are in the run folder."""
+    """Load the Participant files of the release in release_dir (its name is the folder's
+    name), then its Demography files into the participants' attributes. Returns counts;
+    rejected records are in the run folder."""
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
-    release = resolve_release(data_dir, release)
+    source = resolve_release(release_dir)
+    release = source.name
+    # Checked before the run starts: loading participants drops the release first, so a
+    # folder without Participant files (e.g. the folder above the release) must change nothing.
+    if not find_class_files(source, CLASS_NAME):
+        raise LoaderError(
+            f"no {CLASS_NAME} files in {source.path} (expected <release>/<study>/harmonized/*{CLASS_NAME}*.jsonl); "
+            f"is it a release folder? Nothing was changed"
+        )
     params = {"release": release}
 
     with RunLog(log_dir, command) as run_log:
         result = ParticipantLoadResult(release=release, run_dir=run_log.dir)
-        files = find_class_files(data_dir, release, CLASS_NAME)
+        files = find_class_files(source, CLASS_NAME)
         studies = sorted({f.study for f in files})
+        demography_files = find_class_files(source, DEMOGRAPHY_CLASS_NAME)
         log.info(
             "loading %s from %d file(s) in %d stud(ies) of release %s as %s, batches of %d",
             CLASS_NAME, len(files), len(studies), release, settings.describe(), batch_size,
@@ -383,7 +521,7 @@ def load_participants(
                     writer = _StudyWriter(conn, release, study, run_log, batch_size, counts)
                     for source in (f for f in files if f.study == study):
                         for line in read_lines(source.path):
-                            writer.add(_Line(source, line.line, line.text))
+                            writer.add(Line(source, line.line, line.text))
                     writer.flush()
                     log.info("%s: %d lines sent, %d rejected", study, counts.lines, counts.failures)
 
@@ -391,13 +529,37 @@ def load_participants(
                 conn.execute(RESTORE_ORDINAL_SIGN, params)
                 result.group_ranges = conn.execute(INSERT_GROUP_RANGES, params).rowcount
 
-                for study, participants, attributes, first, last, groups in conn.execute(STUDY_SUMMARY, params):
+                log.info("merging %s from %d file(s) into participant attributes", DEMOGRAPHY_CLASS_NAME,
+                         len(demography_files))
+                for study in sorted({f.study for f in demography_files}):
+                    counts = result.studies.setdefault(study, StudyCounts())
+                    writer = _DemographyWriter(conn, release, study, run_log, batch_size, counts)
+                    for source in (f for f in demography_files if f.study == study):
+                        for line in read_lines(source.path):
+                            writer.add(Line(source, line.line, line.text))
+                    writer.flush()
+                    log.info("%s: %d %s lines sent, %d rejected", study, counts.demography_lines,
+                             DEMOGRAPHY_CLASS_NAME, counts.demography_failed)
+                conflicts = conn.execute(RESOLVE_DEMOGRAPHY_CONFLICTS, {**params, "conflict": CONFLICT}).fetchall()
+                for study, participant_id in conflicts:
+                    result.studies[study].demography_conflicts += 1
+                    log.debug("%s: participant %s has disagreeing Demography records", study, participant_id)
+                for study, counts in result.studies.items():
+                    if counts.demography_conflicts:
+                        log.warning("%s: %d participant(s) with disagreeing Demography records; sex or ethnicity "
+                                    "left NULL", study, counts.demography_conflicts)
+
+                for study, participants, attributes, with_demography, first, last, groups in conn.execute(
+                    STUDY_SUMMARY, params
+                ):
                     counts = result.studies.setdefault(study, StudyCounts())
                     counts.participants, counts.attributes = participants, attributes
+                    counts.with_demography = with_demography
                     counts.first_ordinal, counts.last_ordinal, counts.consent_groups = first, last, groups
                     log.info(
-                        "%s: %d participants (ordinals %s-%s, %d consent group(s)), %d attribute rows",
-                        study, participants, first, last, groups, attributes,
+                        "%s: %d participants (ordinals %s-%s, %d consent group(s)), %d attribute rows, "
+                        "%d with demography",
+                        study, participants, first, last, groups, attributes, with_demography,
                     )
 
             log.info("committed release %s: %d participants, %d failure(s)", release, result.participants, result.failures)

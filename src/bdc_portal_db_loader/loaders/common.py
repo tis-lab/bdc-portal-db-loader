@@ -16,10 +16,15 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 import psycopg
 
 from bdc_portal_db_loader.errors import LoaderError
+from bdc_portal_db_loader.runlog import RunLog
+from bdc_portal_db_loader.settings import HM_INDEX_DB
+from bdc_portal_db_loader.sources import SourceFile
 
 log = logging.getLogger(__name__)
 
@@ -142,6 +147,34 @@ def insert_with_fallback[T](
 
 def error_details(e: psycopg.Error) -> dict[str, str | None]:
     return {"error": str(e).strip(), "sqlstate": e.sqlstate}
+
+
+@dataclass(frozen=True)
+class Line:
+    """One source line on its way to the database, with where it came from."""
+
+    file: SourceFile
+    number: int
+    text: str
+
+
+def log_line_failure(run_log: RunLog, release: str, study: str, table: str, line: Line,
+                     details: dict[str, Any]) -> None:
+    """Log a rejected line to the run folder's <table>.failed.jsonl of bdc_dp_hm_index.hm."""
+    run_log.record_failure(
+        HM_INDEX_DB,
+        "hm",
+        table,
+        {
+            "release": release,
+            "study": study,
+            "class": line.file.class_name,
+            "file": str(line.file.path),
+            "line": line.number,
+            **details,
+            "text": line.text,
+        },
+    )
 
 
 def _first_line(e: Exception) -> str:

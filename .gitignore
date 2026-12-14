@@ -11,11 +11,4 @@ wheels/
 
 # Run logs
 logs/
-/.idea/inspectionProfiles/profiles_settings.xml
-/.idea/.gitignore
-/.idea/bdc-portal-db-loader.iml
-/.idea/misc.xml
-/.idea/modules.xml
-/.idea/sqldialects.xml
-/.idea/vcs.xml
-/data/
+/.idea

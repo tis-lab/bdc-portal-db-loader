@@ -16,6 +16,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
+import psycopg
+
+from bdc_portal_db_loader.errors import LoaderError
+
 PACKAGE_LOGGER = "bdc_portal_db_loader"
 _LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 
@@ -51,7 +55,13 @@ class RunLog:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         logger = logging.getLogger(PACKAGE_LOGGER)
-        if exc is not None:
+        if isinstance(exc, (LoaderError, psycopg.DataError, psycopg.errors.RaiseException,
+                            psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled)):
+            # An expected failure (bad input, a refusal from the SQL, a timeout): the message
+            # says it all; the traceback goes to run.log only.
+            logger.error("run %s failed: %s", self.command, str(exc).strip())
+            logger.debug("traceback", exc_info=(exc_type, exc, tb))
+        elif exc is not None:
             logger.error("run %s failed: %s", self.command, exc, exc_info=(exc_type, exc, tb))
         else:
             logger.info("run %s finished", self.command)

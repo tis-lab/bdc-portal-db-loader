@@ -18,7 +18,6 @@ DEFAULT_ADMIN_USER = "postgres"
 DEFAULT_PASSWORD = "postgres"  # development only: bootstrap gives the login roles this too
 DEFAULT_SETUP_USER = "deploy_migrations"
 DEFAULT_LOAD_USER = "rebuild_job"
-DEFAULT_DATA_DIR = "data/release"
 DEFAULT_SQL_DIR = "db/sql/setup"
 DEFAULT_LOG_DIR = "logs"
 DEFAULT_BATCH_SIZE = 1000

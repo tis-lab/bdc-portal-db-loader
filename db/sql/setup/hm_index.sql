@@ -47,7 +47,7 @@ CREATE TABLE hm.participant_attribute (
   release               text,
   ordinal               integer,
   sex                   text,                       -- NULL when Demography records disagree
-  ethnicity             text,
+  ethnicity             text,                       -- NULL when Demography records disagree
   race                  text[],                     -- union across Demography records (multivalued in BDC-HM)
   age_at_index_days     integer,                    -- Participant.age_at_index; not populated by harmonization, not used by summaries
   baseline_visit_id     text,

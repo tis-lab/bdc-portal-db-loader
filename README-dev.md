@@ -9,10 +9,11 @@ usage is in [README.md](README.md). Update this file as decisions change.
 The loader sets up the BDC portal's two PostgreSQL 16 databases and loads harmonized release data
 (BDC-HM JSON Lines files) into them:
 
-- `bdc_dp_metadata`: schemas `catalog` and `access`. No participant-level data. The
-  loader creates it, but no load writes to it yet.
+- `bdc_dp_metadata`: schemas `catalog` and `access`. No participant-level data. The loads
+  don't write to it; `process-02-refresh-catalog` (synthetic data only) fills the catalog.
 - `bdc_dp_hm_index`: schema `hm`, the participant-level projection of BDC-HM,
-  partitioned by release. This is where the loads write.
+  partitioned by release. This is where the loads write, and where `process-01` builds the
+  search tables.
 
 It runs in two ways, so the logic lives in a library and the CLI is a thin layer over it:
 
@@ -28,9 +29,12 @@ db/sql/setup/          setup SQL, kept as delivered (see "db-setup")
   metadata.sql           bdc_dp_metadata schemas, run by db-setup
   hm_index.sql           bdc_dp_hm_index schema, run by db-setup
 schema/bdchm.yaml      the LinkML model: class names match the data file names
-data/release/<release>/<study>/harmonized/<prefix><Class>.jsonl
+data/release/<release>/<study>/harmonized/<prefix><Class><suffix>.jsonl   (sample releases; not in git, see data/release/.gitignore)
+db/sql/*_event.sql, release_check_pass_all.sql   the SQL the event loads and load-checks port (reference)
+db/sql/synthetic/      01-04: the SQL the process-* commands run (reference; tests compare)
+docs/                  per-command guides (users) and developer notes
 src/bdc_portal_db_loader/
-  __init__.py          library API: bootstrap, clean, setup, load_participants, ConnectionSettings, LoaderError
+  __init__.py          library API (see __all__): one function per command, the result types, ConnectionSettings, LoaderError
   cli.py               Typer commands; resolves options, environment variables and defaults
   settings.py          defaults, fixed database and role names, ConnectionSettings
   server.py            db-bootstrap and db-clean (Python versions of the bootstrap SQL)
@@ -38,9 +42,25 @@ src/bdc_portal_db_loader/
   sources.py           finding release, study and class files; streaming records
   runlog.py            per-run log folders
   errors.py            LoaderError
+  truncate.py          db-truncate
   loaders/
-    common.py          release lock, release reset, batch insert with row-by-row fallback
-    participant.py     load-participant
+    common.py          release lock, release reset, batch insert with row-by-row fallback, failure logging
+    participant.py     load-participant (Participant and Demography)
+    event.py           what every hm.event load shares: EVENT_TAIL_SQL, load_events(), batching, results
+    condition.py       load-condition: Condition SQL (HEAD_SQL)
+    drug_exposure.py   load-drug-exposure: DrugExposure SQL (HEAD_SQL)
+    measurement_observation.py  load-measurement-observation: MeasurementObservation SQL (HEAD_SQL)
+    procedure.py       load-procedure: Procedure SQL (HEAD_SQL), from the model (no procedure_event.sql)
+    release_check.py   load-checks (development only): every release check recorded as passed
+    load_all.py        load-all: the loads above, in order, stopping at the first failure; run_steps()
+  process/             process-*: db/sql/synthetic 01-04 (see docs/processing-dev.md)
+    common.py          settings, notices, result sets
+    refresh_index.py   process-01-refresh-index
+    refresh_index_fast.py  process-01-refresh-index-fast: the same results, SQL + Python
+    refresh_catalog.py process-02-refresh-catalog
+    verify_index.py    process-03-verify-index
+    audit_index_age.py process-04-audit-index-age
+    process_all.py     process-all, process-refresh (01-02), process-report (03-04)
 tests/
   test_unit.py         no database needed
   test_database.py     against a real server; skipped when it can't be reached
@@ -53,13 +73,14 @@ tests/
 | Setup SQL execution | No psql dependency (Windows, Azure Functions) | `server.py` ports bootstrap.sql and bootstrap-clean.sql to Python; db-setup runs the schema scripts through psycopg |
 | db-bootstrap | Same as bootstrap.sql; safe to re-run | `server.bootstrap()`: same statements, same order; the `\gexec` conditions become Python checks |
 | db-clean | Drop everything that can be dropped; a failed drop (e.g. a permission error) doesn't stop the rest | `server.clean()`: each step runs on its own and failures become warnings; also runs `DROP OWNED BY` in the maintenance database before each `DROP ROLE` |
+| db-truncate | Empty every table, development only; as the owner role | `truncate.truncate_all()`: lists every top-level table outside the system schemas, checks `has_table_privilege(..., 'TRUNCATE')` in both databases before changing either, then one `TRUNCATE ... RESTART IDENTITY` per database (foreign keys between the listed tables are no obstacle). Default role `deploy_migrations` (acts as `bdc_dp_owner`); `rebuild_job` has no TRUNCATE privilege, so it is refused up front |
 | db-setup | Must not fail if objects already exist | `schema_setup.make_rerunnable()` adds `IF NOT EXISTS` / `OR REPLACE` when it reads the scripts; the .sql files stay unchanged |
 | Role passwords (dev) | Login roles get the same password as the postgres admin | `db-bootstrap` sets it on every login role; `--role-password` changes it, `--no-role-passwords` skips it (Entra on Azure) |
-| Connection roles | postgres for admin work, otherwise the role the schema intends | bootstrap/clean: `postgres`; setup: `deploy_migrations` (acts as `bdc_dp_owner`); loads: `rebuild_job` |
+| Connection roles | postgres for admin work, otherwise the role the schema intends | bootstrap/clean: `postgres`; setup and truncate: `deploy_migrations` (acts as `bdc_dp_owner`, the tables' owner); loads and process-*: `rebuild_job` |
 | Defaults | Command line, then environment, then built-in default; localhost:5431 | Typer `envvar=`; standard `PG*` variables where they fit, `BDC_*` for the rest (see README) |
-| Release selection | `--release` is needed only when there is more than one release | `sources.resolve_release()` |
+| Release selection | A release is given as the path of its folder, absolute or relative to the current directory; the path's last segment is the release name | `--release PATH` (`BDC_RELEASE`), required; `sources.resolve_release()` returns a `Release(name, path)`: `os.path.abspath` (not `resolve()`, so a symbolic link keeps its own name), `~` expanded, surrounding spaces stripped; the name is checked against `hm.release_suffix`'s rule (1-31 of `[0-9A-Za-z._-]`, starting with a letter or digit) before anything runs. Every loader takes `release_dir` as its second argument. |
 | Study selection | Load every study of the release | No `--study` option; studies load in folder-name order |
-| File matching | `<prefix><Class>.jsonl`; .tsv ignored | `sources.is_class_file()`: the stem equals the class name, or ends with it after a non-alphanumeric character (`SYNTH-Observation` matches Observation, `SYNTH-MeasurementObservation` doesn't) |
+| File matching | `<prefix><Class><suffix>.jsonl`; .tsv/.yaml ignored | `sources.is_class_file()`: the stem is the class name, optionally preceded by a prefix ending in a non-alphanumeric character and optionally followed by a `--<tag>` suffix (`SYNTH-Observation` and V1's `SYNTH1-Observation--data` match Observation, `SYNTH-MeasurementObservation` doesn't) |
 | Large files | Millions of records; memory must not grow with file size | Files are streamed line by line, one batch held at a time; consent-group ordering is a renumbering in SQL after the inserts. 1M records: about 50 MB peak memory, 35 s |
 | Participant target | `hm.participant_ordinal` plus minimal `hm.participant_attribute` rows | See "load-participant" |
 | Attribute ordinals | Must match participant_ordinal: look them up by participant ID | `INSERT ... SELECT ... JOIN hm.participant_ordinal ON participant_id` |
@@ -67,13 +88,13 @@ tests/
 | Consent group placeholder | One placeholder per study, so group_range has one row per study | `<study>.N/A` (e.g. `ARIC.N/A`) |
 | Ordinals | Start at 1 and run across all studies; they don't have to persist across loads | Assigned in Python: studies by name, then consent group, then file order; dense (a rejected record takes no ordinal) |
 | Reload | load-participant starts the release over (all tables) | `hm.retire_release_partitions()` and then `hm.create_release_partitions()`, in the load's transaction |
-| Later loads | Add to the release; rerunning a class replaces that class's rows | Not implemented yet; the stubs exist (see "Adding a load command") |
+| Later loads | Add to the release; rerunning a class replaces that class's rows | The event loads (Condition, DrugExposure, MeasurementObservation, Procedure) delete the release's rows of their class, then load; see "Event loads" |
 | Atomicity | A load is all-or-nothing for the release, but rejected records don't roll it back | One transaction; each batch in a savepoint; a failed batch is retried row by row; rejected rows are logged and skipped |
 | Concurrency | (Added) Two loads of one release must not mix | Transaction-scoped advisory lock per release; the second load fails at once |
 | Data validation | None; log failing records | Raw lines are sent as text; SQL casts them to jsonb and to column types; whatever the database rejects (including lines that aren't JSON) is logged |
 | Logs | Kept across runs; one folder per run; organized by schema | `logs/<UTC time>_<command>/<database>/<schema>/<table>.failed.jsonl`, plus `run.log` and `summary.json` |
-| Other classes | Stub commands now, implemented later | `load-person`, `load-visit`, `load-condition`, `load-drug-exposure`, `load-procedure`, `load-observation`, `load-measurement-observation`, `load-sdoh-observation`; same options as load-participant; exit code 2 |
-| catalog schema | Deferred | No load writes to `bdc_dp_metadata` and nothing is registered in `catalog.release` |
+| Other classes | Stub commands now, implemented later | `load-person`, `load-visit`, `load-observation`, `load-sdoh-observation`; same options as load-participant; exit code 2 |
+| catalog schema | Deferred for real releases | No load writes to `bdc_dp_metadata`. For synthetic data, `process-02-refresh-catalog` fills `catalog.release` (status `loading`), `study`, `term`, `term_closure` and `term_availability` |
 | Locked-down environment | No tables may be created except the ones the schema scripts define; temporary tables are allowed | The loaders create no tables. Release partitions are created only through `hm.create_release_partitions()`, which is part of the schema; creating partitions this way is confirmed to be allowed. Nothing uses temporary tables yet: the `TEMPORARY` grant for `rebuild_job` is being added upstream (see "Open items") |
 | Logic placement | As much as possible in SQL, formatted for review; Python-only logic listed in each module's docstring | See "SQL first" below |
 | Driver | psycopg 3, binary build | Works on Windows and in Azure Functions; no system libpq needed |
@@ -148,8 +169,14 @@ environment itself; the CLI and the Azure Function supply the values.
 
 ## Release files (`sources.py`)
 
-- `<data dir>/<release>/<study>/harmonized/`. A study without that folder, or without a
+- `<release folder>/<study>/harmonized/`, the release folder given as a path
+  (`resolve_release()`; its name is the release). A study without that folder, or without a
   file for the class, is skipped with a warning. `provenance.json` and `.tsv` files are ignored.
+- Guards against the wrong folder: load-participant raises `LoaderError` before its run
+  starts when the folder has no Participant files at all, because it drops the release
+  first (pointing at the folder above a release, or at a same-named empty folder, would
+  otherwise wipe the release). An event load with no files for its class only warns: a
+  release may lack a class, and replacing its rows with none is then correct.
 - Several files for one class in a study are all loaded, in file-name order.
 - Files are JSON Lines, and `.json` files are read the same way. A single JSON document or
   array would need a streaming parser (e.g. ijson); none of the data uses one.
@@ -158,6 +185,11 @@ environment itself; the CLI and the Azure Function supply the values.
   and logged like any other bad record.
 
 ## load-participant (`loaders/participant.py`)
+
+Reads each study's Participant files, then its Demography files (BDC-HM class `Demography`),
+in the same transaction. Demography lines that name no participant of their study, or aren't
+JSON, are rejected and logged to `participant_attribute.failed.jsonl` with `"class": "Demography"`.
+A study without a Demography file is skipped with a warning (V2 has none).
 
 ### Mapping
 
@@ -170,12 +202,14 @@ environment itself; the CLI and the Azure Function supply the values.
 | `participant_ordinal.consent_group` | first entry of `consents` (a string or an object's `id`); else `<study>.N/A` |
 | `participant_attribute.ordinal` | looked up by participant ID in `participant_ordinal` |
 | `participant_attribute.age_at_index_days` | `age_at_index`, cast by the database |
-| `participant_attribute.sex/ethnicity/race/baseline_*` | NULL: there are no Demography files yet |
+| `participant_attribute.sex/ethnicity` | Demography `sex`/`ethnicity` of the participant named by `associated_participant` (same study), stored as given; NULL with no Demography record, or when the participant's records disagree |
+| `participant_attribute.race` | union of the participant's Demography `race` values (a list or one value), sorted, no duplicates |
+| `participant_attribute.baseline_*` | NULL |
 | `group_range` | one row per consent group: min/max ordinal, `min(research_study_id)` |
 
-All of this mapping is in the SQL constants at the top of the module. The current data has only `id` and `associated_person`, so every participant gets
-`<study>.N/A`, and `consents` and `age_at_index` are always NULL. The code for them is in
-place for when the data has them.
+All of this mapping is in the SQL constants at the top of the module. The sample releases
+have no `consents` or `age_at_index`, so every participant gets `<study>.N/A` and no index
+age. The code for them is in place for when the data has them.
 
 A missing `id` becomes `N/A` as the requirements say. A second participant without an
 `id` then breaks the `(release, participant_id)` unique key and is logged as rejected.
@@ -200,7 +234,11 @@ A missing `id` becomes `N/A` as the requirements say. A second participant witho
    because a unique key is checked row by row and renumbering in place could collide. Only rows
    whose ordinal changes are touched, so with one group per study (today's data) nothing is.
 5. `INSERT_GROUP_RANGES`: one `group_range` row per consent group.
-6. `STUDY_SUMMARY`: counts and ordinal ranges per study. Commit, then write `summary.json`.
+6. `MERGE_DEMOGRAPHY`, per study in batches: the Demography lines' sex, ethnicity and race
+   into the participants' attribute rows (several records per participant: race is the
+   union; sex and ethnicity are NULL when the records disagree, held as a marker until
+   `RESOLVE_DEMOGRAPHY_CONFLICTS`, so the marker is never committed).
+7. `STUDY_SUMMARY`: counts and ordinal ranges per study. Commit, then write `summary.json`.
 
 If anything other than a rejected record goes wrong (lost connection, cancelled statement,
 bug), the whole transaction rolls back and the release is left as it was before the load.
@@ -241,6 +279,107 @@ can't `ANALYZE`, so fresh partitions usually have no estimate until autovacuum r
 - Possible speedup: `COPY` into the partition instead of `INSERT ... unnest`, with the same
   fallback on failure. It isn't needed at current volumes.
 
+## Event loads: load-condition, load-drug-exposure, load-measurement-observation, load-procedure (`loaders/event.py`)
+
+Full details: [docs/condition-loading-dev.md](docs/condition-loading-dev.md) (the shared
+machinery, with Condition as the example),
+[docs/drug-exposure-loading-dev.md](docs/drug-exposure-loading-dev.md) and
+[docs/measurement-observation-loading-dev.md](docs/measurement-observation-loading-dev.md) and
+[docs/procedure-loading-dev.md](docs/procedure-loading-dev.md).
+For users: [docs/condition-loading.md](docs/condition-loading.md),
+[docs/drug-exposure-loading.md](docs/drug-exposure-loading.md),
+[docs/measurement-observation-loading.md](docs/measurement-observation-loading.md),
+[docs/procedure-loading.md](docs/procedure-loading.md). load-procedure has no SQL file to port:
+its mapping comes from the model (see its developer notes).
+
+Each ports a `db/sql/<class>_event.sql` file (which reads a `json_object` table) to the
+streaming loader: same columns, same checks in the same order, same messages. Each class
+module has an `EventClass` whose `HEAD_SQL` reads, checks and maps the class's fields;
+`event.py`'s `EVENT_TAIL_SQL` completes it into one statement per batch that handles copies
+of an id, inserts into `hm.event`, and returns one row per line saying what happened to
+it. Python (`load_events()`) logs and counts those rows. Each module's docstring has its
+column mapping.
+
+Differences from the SQL files, all from reading files in batches instead of a whole table:
+
+| `<class>_event.sql` | the event loads |
+|---|---|
+| Copies of an id are compared as whole JSON objects | Compared on the columns written: copies that differ only in fields not loaded (e.g. `condition_severity`, `route_concept`, `method_type`) count as identical |
+| Differing copies: all skipped | The same, but an earlier copy already written in an earlier batch is deleted again when a differing copy arrives (logged as `removed`). The id is remembered (`%(conflicted)s`), so later copies are skipped too. |
+| Records counted only | Each skipped record is also logged to `hm/event.failed.jsonl` with its file, line and reason |
+| A line that isn't JSON can't occur | Rejected by the database and logged (the batch is retried line by line) |
+| A record that is not an object can't occur; ids come from the table | Skipped as `with no id` (also when `id` is missing or blank) |
+| Creates the release's partitions | Not needed: it stops unless load-participant has run, which creates them |
+
+Identical copies keep the first file's name: studies and files are read in name order.
+
+## load-checks (`loaders/release_check.py`) — development only
+
+Ports `db/sql/release_check_pass_all.sql`: one `INSERT ... ON CONFLICT DO UPDATE` writes a
+`hm.release_check` row per check (`CHECK_NAMES`, the table's `check_name` constraint in its
+order), with `expected = actual = 0`, `passed = true`, `checked_at = now()`. Nothing is
+verified; the point is to let the search API serve a development release.
+
+| | release_check_pass_all.sql | load-checks |
+|---|---|---|
+| Release | `SET parse.release` | `--release PATH`, the release's folder, like the loads (its name is the release; the folder must exist) |
+| Check names | literal in the SQL | `CHECK_NAMES`, passed as `%(checks)s`; `test_load_checks` compares it with the constraint in the database |
+| Concurrency | none | takes the release lock, like the loads |
+| Empty release | not checked | warns if `hm.participant_ordinal` has no rows for it, and records the checks anyway |
+| Output | `NOTICE` with the count | which checks were written and which replaced a row (`RETURNING xmax <> 0`), in `summary.json` with `"verified": false` |
+| Confirmation | none | the CLI asks unless `--yes`, as `db-clean` does; the library function doesn't ask |
+
+Why the guard: `hm.release_check` isn't partitioned, so retiring or reloading a release
+keeps its rows, and `rebuild_job` has no DELETE on it (hm_index.sql). Rows recorded by
+mistake can only be removed by `bdc_dp_owner` or an admin. Re-running the command is
+harmless: it rewrites the same rows.
+
+The real checks (counting participants, NULL statuses, unmapped relationships, demography
+conflicts, baseline coverage, unit and value checks, public facets, the overview row) are
+not implemented; they depend on the derived tables' build step (see Open items).
+
+## load-all (`loaders/load_all.py`)
+
+Runs `load_participants()`, then `load_events()` for each of `EVENT_STEPS` (Condition,
+DrugExposure, MeasurementObservation, Procedure), then `record_checks_passed()` unless
+`include_checks=False`. `STEPS` lists the command names in order.
+
+- Order: participants first, because it starts the release over and the others look up
+  ordinals; checks last, after the data they would describe. The event loads don't depend on
+  each other.
+- Transactions: none of its own. Each step commits as when run alone, so a failure leaves
+  the earlier steps committed. One transaction around everything would need each loader to
+  take a connection from outside; not done, since rerunning load-all already repairs a
+  partial load (load-participant drops the release first).
+- Failure: any exception from a step (`LoaderError`, a database error) is caught, recorded in
+  the step's `StepResult` (`ok=False`, `error`), and stops the loop; the remaining steps go
+  in `not_run`. `load_all()` itself raises only for a bad argument or a missing release
+  (`resolve_release()` runs before anything). The CLI turns a failed result into exit code 1.
+  `KeyboardInterrupt` isn't caught.
+- Confirmation: the CLI asks once, up front, before any step runs (unless `--yes` or
+  `--skip-checks`), so an answer of no changes nothing. The library doesn't ask.
+- Logs: load-all opens its own `RunLog` and passes its folder as each step's `log_dir`, so
+  the steps' run folders nest inside it. Its `run.log` gets every step's records too (its
+  handler stays attached while the steps add and remove their own).
+- Tests: `test_load_all` runs all steps on a small release (one DrugExposure skipped,
+  which doesn't stop it), checks the step summaries, the nested folders and `summary.json`,
+  runs it with `include_checks=False`, and makes the first step fail on the release lock to
+  check that the rest don't run and nothing changes.
+
+## Processing: process-* (`process/`)
+
+Runs `db/sql/synthetic`'s four files with the same results, embedding their SQL (tests
+compare the embedded SQL with the files, and run the files and the commands and compare
+what they write). Two intended differences: no command reads the files' raw-records table
+(`dp_data`): 01 leaves out its optional study-label lookup, and 04 reads the release's
+Participant files. The commands are independent: process-02 reads its input from
+`bdc_dp_hm_index` instead of 01's session handoff, and checks that 01 has run and still
+matches. `process-01-refresh-index-fast` computes 01's results in Python and SQL in seconds
+(the file's PL/pgSQL takes tens of minutes on V2); the core fingerprint is streamed, because
+building it as the file does takes almost 900 MB of server memory on V2.
+`process-refresh` (01-02), `process-report` (03-04) and `process-all` run them in order.
+Full details: [docs/processing-dev.md](docs/processing-dev.md).
+
 ## Logs (`runlog.py`)
 
 ```
@@ -273,20 +412,37 @@ See the table in README.md. Conventions:
 uv run pytest
 ```
 
-- `test_unit.py`: file matching, release resolution, line streaming,
-  re-runnable SQL (checked against the real scripts), command names.
+- `test_unit.py`: file matching, release paths and names, line streaming, re-runnable SQL
+  (checked against the real scripts), command names, the process commands' SQL against
+  `db/sql/synthetic` (with the two intended differences), and that the package never names
+  the raw-records table.
 - `test_database.py`: runs only if it can connect as `postgres` to `PGHOST:PGPORT`
   (default localhost:5431). It starts with `clean()` and runs bootstrap and setup twice each,
-  to check they can be re-run. Then it loads the repository release twice, loads a generated
-  `TEST-BAD` release with rejected records of every kind (duplicate ID, missing ID, not JSON,
-  not an object, bad age) and several consent groups, and checks the release lock.
-  **It leaves the databases as they are afterwards** so you can inspect them; the next run drops everything.
+  to check they can be re-run. **It leaves the databases as they are afterwards** so you can
+  inspect them; the next run drops everything. Most tests build small releases in a
+  temporary folder; the ones that need the sample releases in `data/release` (not in git)
+  are skipped when they aren't there (`needs_v1`, `RELEASES`).
+  - Loads: the sample releases twice each; `TEST-BAD` (rejected records of every kind,
+    consent groups, Demography); the release lock; a release folder without Participant
+    files changing nothing.
+  - Event loads: `test_load_condition` (every skip reason, identical and differing copies
+    within and across batches), `test_load_drug_exposure` (an id shared with a Condition,
+    reruns replacing only their class), `test_load_measurement_observation` (value columns),
+    `test_load_procedure`.
+  - `test_load_checks`, `test_load_all`, `test_truncate` (both roles).
+  - Processing: the commands against the SQL files on V1 (every row and the handoff);
+    `test_refresh_index_fast_matches_the_sql_file` on generated releases reaching every
+    branch; refusals; independence and order of the steps; `process-refresh` and
+    `process-report`; the streamed core fingerprint against the file's query.
 - The 1M-record memory check was done once by hand and isn't part of the test suite.
 
 ## Adding a load command
 
+For another `hm.event` class, follow "Extending to other event classes" in
+docs/condition-loading-dev.md instead: it only needs a `HEAD_SQL` and an `EventClass`.
+
 1. Add `loaders/<class>.py` with a function shaped like `load_participants()`: settings,
-   data dir, log dir, release, batch size; returns a result with `to_dict()`.
+   release folder, log dir, batch size; returns a result with `to_dict()`.
 2. Inside one transaction:
    - Take `lock_release()`.
    - **Don't** call `reset_release()`; only load-participant starts a release over.
@@ -337,11 +493,13 @@ Not planned yet; this records what's feasible.
 
 ## Open items
 
-- Demography source for sex, ethnicity and race in `participant_attribute`. There are no Demography files yet.
 - Real consent groups. Today every study gets a `<study>.N/A` placeholder, and `consents` is never present in the data.
-- Writing to `catalog.release` / `catalog.study` in `bdc_dp_metadata` (deferred).
-  `hm.retire_release_partitions`'s comment expects the release to be marked retired there first.
-- Loaders for the other classes, and the build step for the derived `hm` tables.
+- Writing to `catalog.release` / `catalog.study` in `bdc_dp_metadata` for real releases
+  (process-02 does it only for synthetic data). `hm.retire_release_partitions`'s comment
+  expects the release to be marked retired there first.
+- Loaders for the other classes (Person, Visit, Observation, SdohObservation: no
+  `<class>_event.sql` for them in db/sql yet), and the build step for the derived `hm` tables.
+- The real release checks behind `hm.release_check` (load-checks only records them as passed, for development).
 - Schema migrations: db-setup creates objects but doesn't alter existing ones.
 - Packaging the SQL files for Azure, or reading them from a configured location.
 - `server.py` must be kept in step with bootstrap.sql and bootstrap-clean.sql by hand.

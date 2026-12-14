@@ -1,17 +1,25 @@
 """Finding and reading the release files.
 
-Layout: <data dir>/<release>/<study>/harmonized/<prefix><Class>.jsonl (or .json), where the
-prefix is optional and ends in a non-alphanumeric character (e.g. "SYNTH-Participant.jsonl").
-Other files, such as the .tsv copies, are ignored. Files are JSON Lines and are streamed:
-memory use does not grow with file size.
+A release is given as the path of its folder, absolute or relative to the current
+directory; the folder's name (the path's last segment) is the release name:
 
-All of this module is Python logic (there is no SQL here): which files belong to a class,
-the order studies and files are read in (by name), and splitting files into lines.
+    <release folder>/<study>/harmonized/<prefix><Class><suffix>.jsonl (or .json)
+
+The prefix is optional and ends in a non-alphanumeric character, and the suffix is optional
+and starts with "--". Both release formats so far match: "SYNTH-Participant.jsonl" (V2) and
+"SYNTH1-Participant--data.jsonl" (V1). Other files, such as the .tsv copies, are ignored.
+Files are JSON Lines and are streamed: memory use does not grow with file size.
+
+All of this module is Python logic (there is no SQL here): the release name, which files
+belong to a class, the order studies and files are read in (by name), and splitting files
+into lines.
 """
 
 from __future__ import annotations
 
 import logging
+import os
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,55 +48,62 @@ class SourceLine:
     text: str
 
 
-def list_releases(data_dir: str | Path) -> list[str]:
-    data_dir = Path(data_dir)
-    if not data_dir.is_dir():
-        raise LoaderError(f"data directory not found: {data_dir} (set --data-dir or BDC_DATA_DIR)")
-    return sorted(p.name for p in data_dir.iterdir() if p.is_dir())
+# hm.release_suffix's rule for release names (hm_index.sql): partitions are named after them.
+RELEASE_NAME = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]{0,30}")
 
 
-def resolve_release(data_dir: str | Path, release: str | None) -> str:
-    """The release to load: the one named, or the only one there is."""
-    releases = list_releases(data_dir)
-    if release:
-        if release not in releases:
-            raise LoaderError(f"release {release!r} not found in {data_dir}; found: {releases or 'none'}")
-        return release
-    if len(releases) == 1:
-        return releases[0]
-    if not releases:
-        raise LoaderError(f"no release folders in {data_dir}")
-    raise LoaderError(f"{len(releases)} releases in {data_dir}; choose one with --release: {', '.join(releases)}")
+@dataclass(frozen=True)
+class Release:
+    name: str     # the folder's name: the release in the database
+    path: Path    # the folder, absolute
 
 
-def list_studies(data_dir: str | Path, release: str) -> list[str]:
-    release_dir = Path(data_dir) / release
-    return sorted(p.name for p in release_dir.iterdir() if p.is_dir())
+def resolve_release(release_dir: str | Path) -> Release:
+    """The release in a folder: an absolute or relative path (relative to the current
+    directory; "~" is expanded). The name is the path's last segment as given: a symbolic
+    link is not followed, so a link named after the release works."""
+    given = str(release_dir).strip()
+    if not given:
+        raise LoaderError("no release folder given (set --release or BDC_RELEASE)")
+    path = Path(os.path.abspath(Path(given).expanduser()))
+    if not path.is_dir():
+        raise LoaderError(f"release folder not found: {path} (from {given!r})")
+    name = path.name
+    if not RELEASE_NAME.fullmatch(name):
+        raise LoaderError(
+            f"release folder name {name!r} (from {path}) can't be a release name: it must be 1-31 letters, "
+            "digits, '.', '_' or '-', starting with a letter or digit"
+        )
+    return Release(name, path)
+
+
+def list_studies(release: Release) -> list[str]:
+    return sorted(p.name for p in release.path.iterdir() if p.is_dir())
 
 
 def is_class_file(path: Path, class_name: str) -> bool:
-    """True for <class>.json(l) or <prefix><sep><class>.json(l): "SYNTH-Observation" matches
-    Observation, "SYNTH-MeasurementObservation" does not."""
+    """True for [<prefix><sep>]<class>[--<tag>].json(l): "SYNTH-Observation" and
+    "SYNTH1-Observation--data" match Observation, "SYNTH-MeasurementObservation" does not."""
     if path.suffix.lower() not in JSON_SUFFIXES or not path.is_file():
         return False
-    stem = path.stem
-    if stem == class_name:
-        return True
-    return stem.endswith(class_name) and not stem[-len(class_name) - 1].isalnum()
+    pattern = rf"(?:.*[^A-Za-z0-9])?{re.escape(class_name)}(?:--.*)?"
+    return re.fullmatch(pattern, path.stem) is not None
 
 
-def find_class_files(data_dir: str | Path, release: str, class_name: str) -> list[SourceFile]:
-    """The class's files in every study of the release, by study name, then file name."""
+def find_class_files(release: Release, class_name: str, *, warn_missing: bool = True) -> list[SourceFile]:
+    """The class's files in every study of the release, by study name, then file name.
+    warn_missing=False is for optional classes: a study without a file isn't worth a warning."""
     files = []
-    for study in list_studies(data_dir, release):
-        harmonized = Path(data_dir) / release / study / HARMONIZED_DIR
+    for study in list_studies(release):
+        harmonized = release.path / study / HARMONIZED_DIR
         if not harmonized.is_dir():
-            log.warning("study %s/%s has no %s folder; skipped", release, study, HARMONIZED_DIR)
+            if warn_missing:
+                log.warning("study %s/%s has no %s folder; skipped", release.name, study, HARMONIZED_DIR)
             continue
         matches = sorted(p for p in harmonized.iterdir() if is_class_file(p, class_name))
-        if not matches:
-            log.warning("study %s/%s has no %s file; skipped", release, study, class_name)
-        files.extend(SourceFile(release, study, class_name, p) for p in matches)
+        if not matches and warn_missing:
+            log.warning("study %s/%s has no %s file; skipped", release.name, study, class_name)
+        files.extend(SourceFile(release.name, study, class_name, p) for p in matches)
     return files
 
 
