@@ -186,3 +186,65 @@ def test_process_command_names_follow_the_files():
 
     files = sorted(p.stem for p in SYNTHETIC_DIR.glob("*.sql"))
     assert list(STEPS) == ["process-" + f.replace("_", "-") for f in files]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (None, []),
+        ("", []),
+        (" , ,", []),
+        ("MONDO:0005015", ["MONDO:0005015"]),
+        (" MONDO:0005015 , HP:0000822,MONDO:0005015", ["HP:0000822", "MONDO:0005015"]),
+        ("OMOP:4152194,ATC:A10A", ["ATC:A10A", "OMOP:4152194"]),
+    ],
+)
+def test_parse_extra_terms(text, expected):
+    from bdc_portal_db_loader.process.common import parse_extra_terms
+
+    assert parse_extra_terms(text) == expected
+
+
+@pytest.mark.parametrize("text", ["nocolon", "MONDO:", "1BAD:1", "MONDO:1;DROP TABLE x", "MONDO:a b", "MONDO:1|2"])
+def test_parse_extra_terms_refuses_what_is_not_a_curie(text):
+    from bdc_portal_db_loader.process.common import parse_extra_terms
+
+    with pytest.raises(LoaderError, match="CURIEs"):
+        parse_extra_terms(text)
+
+
+def test_public_terms_are_the_observed_concepts_plus_the_extra_terms():
+    from bdc_portal_db_loader.process.common import OBSERVED_CONCEPTS, public_terms
+
+    class Result:
+        def fetchall(self):
+            return [("HP:2",), ("ATC:A10",)]
+
+    class Conn:
+        def execute(self, sql, params):
+            assert sql == OBSERVED_CONCEPTS and params == {"release": "r1"}
+            return Result()
+
+    assert public_terms(Conn(), "r1", ["MONDO:1", "HP:2"]) == ["ATC:A10", "HP:2", "MONDO:1"]
+    assert public_terms(Conn(), "r1", []) == ["ATC:A10", "HP:2"]
+
+
+def test_every_closure_ancestor_read_is_limited_to_the_public_terms():
+    """With a large imported closure, an ancestor that is not a public term must never reach
+    term_member, the public rows, the catalog terms or the published-terms check."""
+    from bdc_portal_db_loader.process import refresh_catalog, refresh_index, refresh_index_fast
+
+    statements = {
+        "fast HAS_MULTI_CLASS_TERM": refresh_index_fast.HAS_MULTI_CLASS_TERM,
+        "fast INSERT_TERM_MEMBERS": refresh_index_fast.INSERT_TERM_MEMBERS,
+        "fast TERM_COUNT": refresh_index_fast.TERM_COUNT,
+        "fast SINGLES": refresh_index_fast.SINGLES,
+        "catalog PAYLOAD": refresh_catalog.PAYLOAD,
+        "catalog CHECK_PUBLISHED": refresh_catalog.CHECK_PUBLISHED,
+    }
+    for name, sql in statements.items():
+        assert "c.ancestor=ANY(%(public_terms)s::text[])" in sql, name
+    # The DO block: every read of a closure ancestor goes through public_terms.
+    block = refresh_index.REFRESH_INDEX
+    assert block.count("c.ancestor=ANY(public_terms)") == 5
+    assert "synthetic.extra_terms" in block

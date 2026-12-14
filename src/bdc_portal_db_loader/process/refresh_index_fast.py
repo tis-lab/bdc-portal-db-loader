@@ -49,7 +49,7 @@ from psycopg.types.json import Jsonb
 
 from bdc_portal_db_loader.errors import LoaderError
 from bdc_portal_db_loader.loaders.common import lock_release
-from bdc_portal_db_loader.process.common import core_fingerprint, set_local
+from bdc_portal_db_loader.process.common import core_fingerprint, parse_extra_terms, public_terms, set_local
 from bdc_portal_db_loader.process.refresh_catalog import PAYLOAD
 from bdc_portal_db_loader.process.refresh_index import (
     DEFAULT_LOCK_TIMEOUT,
@@ -110,7 +110,7 @@ INSERT INTO hm.term_closure(release,ancestor,descendant)
 
 HAS_MULTI_CLASS_TERM = """
 SELECT EXISTS (SELECT c.ancestor FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant
-               WHERE c.release=%(release)s AND e.concept<>'N/A' GROUP BY c.ancestor HAVING count(DISTINCT e.source_class)>1)
+               WHERE c.release=%(release)s AND e.concept<>'N/A' AND c.ancestor=ANY(%(public_terms)s::text[]) GROUP BY c.ancestor HAVING count(DISTINCT e.source_class)>1)
 """
 
 DELETE_TERM_MEMBERS = "DELETE FROM hm.term_member WHERE release=%(release)s"
@@ -125,7 +125,7 @@ INSERT INTO hm.term_member(release,concept,status_rule,ordinal)
       WHEN e.status='PRESENT' THEN ARRAY['present','present_or_historical']
       WHEN e.status='HISTORICAL' THEN ARRAY['present_or_historical']
       WHEN e.status='ABSENT' THEN ARRAY['absent'] ELSE ARRAY['unknown'] END) rules(rule)
-    WHERE e.release=%(release)s AND e.concept<>'N/A'
+    WHERE e.release=%(release)s AND e.concept<>'N/A' AND c.ancestor=ANY(%(public_terms)s::text[])
       AND (e.source_class<>'Condition' OR aliases->'relationship'->>e.relationship='ONESELF')
 """
 
@@ -141,13 +141,13 @@ INSERT_GROUP_RANGE = "INSERT INTO hm.group_range VALUES (%(release)s, %(group)s,
 
 TERM_COUNT = """
 SELECT count(DISTINCT c.ancestor) FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant
-WHERE c.release=%(release)s AND e.concept<>'N/A'
+WHERE c.release=%(release)s AND e.concept<>'N/A' AND c.ancestor=ANY(%(public_terms)s::text[])
 """
 
 # The file's singles: each term with an observed descendant, and its 'present' members.
 SINGLES = """
 WITH terms_in_release AS (
-  SELECT DISTINCT c.ancestor concept FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant WHERE c.release=%(release)s AND e.concept<>'N/A'
+  SELECT DISTINCT c.ancestor concept FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant WHERE c.release=%(release)s AND e.concept<>'N/A' AND c.ancestor=ANY(%(public_terms)s::text[])
 )
 SELECT t.concept,coalesce(array_agg(DISTINCT m.ordinal ORDER BY m.ordinal) FILTER(WHERE m.ordinal IS NOT NULL),'{}'::integer[]) members
 FROM terms_in_release t LEFT JOIN hm.term_member m ON m.release=%(release)s AND m.concept=t.concept AND m.status_rule='present' GROUP BY t.concept
@@ -389,6 +389,7 @@ def refresh_index_fast(
     confirm: bool = False,
     accept_demo_republication: bool = False,
     max_terms: int = DEFAULT_MAX_TERMS,
+    extra_terms: str | None = None,
     lock_timeout: str = DEFAULT_LOCK_TIMEOUT,
     statement_timeout: str | None = None,
     command: str = COMMAND,
@@ -408,6 +409,7 @@ def refresh_index_fast(
     if not accept_demo_republication:
         raise LoaderError("This changes an existing synthetic publication; confirm an isolated demo with "
                           "synthetic.accept_demo_republication=true")
+    extras = parse_extra_terms(extra_terms)
     params = {"release": release, "aliases": ALIASES_JSON}
 
     with RunLog(log_dir, command) as run_log:
@@ -439,6 +441,8 @@ def refresh_index_fast(
                     raise LoaderError("Unknown demographic enum or negative age; no source data is rewritten")
                 if conn.execute(HAS_BAD_EVENTS, params).fetchone()[0]:
                     raise LoaderError("Invalid searchable event class/concept/status/relationship")
+                # The file's public_terms: observed concepts plus the extra terms (not every closure ancestor).
+                params = {**params, "public_terms": public_terms(conn, release, extras)}
                 conn.execute(ADD_SELF_EDGES, params)
                 if conn.execute(HAS_MULTI_CLASS_TERM, params).fetchone()[0]:
                     raise LoaderError("A term spans multiple BDC-HM classes; catalog.term cannot represent it")
@@ -454,8 +458,9 @@ def refresh_index_fast(
                                         "ordinals; source preserved")
                 (term_count,) = conn.execute(TERM_COUNT, params).fetchone()
                 if term_count > max_terms:
-                    raise LoaderError(f"{term_count} terms exceed synthetic.max_terms={max_terms}; no partial "
-                                      "publication is committed")
+                    raise LoaderError(f"{term_count} public terms exceed synthetic.max_terms={max_terms} (observed "
+                                      "concepts plus --extra-terms; raise --max-terms up to 500 or trim "
+                                      "--extra-terms); no partial publication is committed")
 
                 study_of = dict(conn.execute(PARTICIPANTS, params).fetchall())
                 ordinals = sorted(study_of)

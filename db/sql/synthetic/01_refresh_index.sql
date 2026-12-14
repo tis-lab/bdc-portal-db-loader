@@ -7,6 +7,11 @@
 --   SET synthetic.release = '2026.10';
 --   SET synthetic.confirm = 'true';
 -- Optional: SET synthetic.max_terms = '100';
+-- Optional: SET synthetic.extra_terms = 'MONDO:0005015,HP:0000822';
+--   Public terms are the release's observed concepts plus these extra CURIEs (an extra term is used only
+--   if it has an observed descendant). hm.term_closure may hold thousands of ancestors, for example the
+--   full Monarch closure. They are used to find descendants, but only the public terms get membership
+--   rows, public summary rows and catalog terms.
 -- Pause other loaders while this runs; it locks the source tables against writes.
 -- If a previous transaction failed, run ROLLBACK first.
 -- When finished, copy metadata_handoff_sql to the metadata connection for step 02.
@@ -24,6 +29,7 @@ DECLARE
   row_data jsonb; bucket jsonb; child jsonb; entry jsonb; facets jsonb; roots jsonb; children jsonb;
   members integer[]; other_members integer[]; set_key text; state text; noisy integer;
   group_row record; candidate record; term_count integer; bad integer;
+  public_terms text[]; extra_terms text[];
   studies jsonb; terms jsonb; availability jsonb; closure_data jsonb; warnings jsonb := '[]';
   source_oid oid;
   phase integer; atoms jsonb; next_atoms jsonb; atom jsonb;
@@ -82,12 +88,20 @@ BEGIN
       (e.source_class='Procedure' AND (e.status IS NULL OR e.status NOT IN ('PRESENT','ABSENT','UNKNOWN'))))) THEN
     RAISE EXCEPTION 'Invalid searchable event class/concept/status/relationship';
   END IF;
+  -- Public terms: every observed concept, plus the optional extra terms. Everything below that used to take
+  -- "every ancestor in hm.term_closure" now takes only these, so a large imported closure cannot inflate the
+  -- public table (the pairs grow with the square of the term count).
+  extra_terms:=ARRAY(SELECT DISTINCT btrim(t) FROM unnest(string_to_array(coalesce(current_setting('synthetic.extra_terms',true),''),',')) t WHERE btrim(t)<>'');
+  IF EXISTS (SELECT FROM unnest(extra_terms) t WHERE t !~ '^[A-Za-z][A-Za-z0-9._-]*:[^[:space:]|*?]+$') THEN
+    RAISE EXCEPTION 'synthetic.extra_terms must be comma-separated CURIEs';
+  END IF;
+  public_terms:=ARRAY(SELECT DISTINCT e.concept FROM hm.event e WHERE e.release=r AND e.concept IS NOT NULL AND e.concept<>'N/A')||extra_terms;
   -- Existing imported closure is preserved; only missing self-edges are added.
   INSERT INTO hm.term_closure(release,ancestor,descendant)
     SELECT DISTINCT r,concept,concept FROM hm.event WHERE release=r AND concept IS NOT NULL AND concept<>'N/A'
     ON CONFLICT DO NOTHING;
   IF EXISTS (SELECT c.ancestor FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant
-             WHERE c.release=r AND e.concept<>'N/A' GROUP BY c.ancestor HAVING count(DISTINCT e.source_class)>1) THEN
+             WHERE c.release=r AND e.concept<>'N/A' AND c.ancestor=ANY(public_terms) GROUP BY c.ancestor HAVING count(DISTINCT e.source_class)>1) THEN
     RAISE EXCEPTION 'A term spans multiple BDC-HM classes; catalog.term cannot represent it';
   END IF;
   -- Refresh membership rows without changing ordinals or consent assignments.
@@ -100,7 +114,7 @@ BEGIN
       WHEN e.status='PRESENT' THEN ARRAY['present','present_or_historical']
       WHEN e.status='HISTORICAL' THEN ARRAY['present_or_historical']
       WHEN e.status='ABSENT' THEN ARRAY['absent'] ELSE ARRAY['unknown'] END) rules(rule)
-    WHERE e.release=r AND e.concept<>'N/A'
+    WHERE e.release=r AND e.concept<>'N/A' AND c.ancestor=ANY(public_terms)
       AND (e.source_class<>'Condition' OR aliases->'relationship'->>e.relationship='ONESELF');
   DELETE FROM hm.group_range WHERE release=r;
   FOR group_row IN SELECT consent_group,min(research_study_id) study,min(ordinal) lo,max(ordinal) hi,
@@ -112,10 +126,10 @@ BEGIN
     END IF;
   END LOOP;
   -- Each ancestor that actually has an observed descendant is a candidate public term.
-  SELECT count(DISTINCT c.ancestor) INTO term_count FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant WHERE c.release=r AND e.concept<>'N/A';
-  IF term_count>max_terms THEN RAISE EXCEPTION '% terms exceed synthetic.max_terms=%; no partial publication is committed',term_count,max_terms; END IF;
+  SELECT count(DISTINCT c.ancestor) INTO term_count FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant WHERE c.release=r AND e.concept<>'N/A' AND c.ancestor=ANY(public_terms);
+  IF term_count>max_terms THEN RAISE EXCEPTION '% public terms exceed synthetic.max_terms=% (observed concepts plus synthetic.extra_terms; raise max_terms up to 500 or trim extra_terms); no partial publication is committed',term_count,max_terms; END IF;
   WITH terms_in_release AS (
-    SELECT DISTINCT c.ancestor concept FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant WHERE c.release=r AND e.concept<>'N/A'
+    SELECT DISTINCT c.ancestor concept FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant WHERE c.release=r AND e.concept<>'N/A' AND c.ancestor=ANY(public_terms)
   ), singles AS (
     SELECT t.concept,coalesce(array_agg(DISTINCT m.ordinal ORDER BY m.ordinal) FILTER(WHERE m.ordinal IS NOT NULL),'{}'::integer[]) members
     FROM terms_in_release t LEFT JOIN hm.term_member m ON m.release=r AND m.concept=t.concept AND m.status_rule='present' GROUP BY t.concept
@@ -243,7 +257,7 @@ BEGIN
   SELECT coalesce(jsonb_agg(jsonb_build_object('id',s,'title',coalesce(source_meta->s->>'name',source_meta->s->>'title','Synthetic study: '||s),'description',source_meta->s->>'description') ORDER BY s COLLATE "C"),'[]') INTO studies
     FROM (SELECT DISTINCT research_study_id s FROM hm.participant_ordinal WHERE release=r) q;
   SELECT coalesce(jsonb_agg(jsonb_build_object('curie',concept,'class',cls) ORDER BY concept COLLATE "C"),'[]') INTO terms FROM (
-    SELECT c.ancestor concept,min(e.source_class) cls FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant WHERE c.release=r AND e.concept<>'N/A' GROUP BY c.ancestor) q;
+    SELECT c.ancestor concept,min(e.source_class) cls FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant WHERE c.release=r AND e.concept<>'N/A' AND c.ancestor=ANY(public_terms) GROUP BY c.ancestor) q;
   SELECT coalesce(jsonb_agg(jsonb_build_object('ancestor',ancestor,'descendant',descendant) ORDER BY ancestor COLLATE "C",descendant COLLATE "C"),'[]') INTO closure_data
     FROM hm.term_closure WHERE release=r
       AND ancestor IN (SELECT value->>'curie' FROM jsonb_array_elements(terms))
@@ -263,6 +277,8 @@ BEGIN
   PERFORM set_config('synthetic.handoff',payload::text,false);
   RAISE NOTICE 'Release %, core unchanged: % participants, % attributes, % events, % release checks. % public rows. Core fingerprint %',r,
     jsonb_array_length(after_core->'participant_ordinal'),jsonb_array_length(after_core->'participant_attribute'),jsonb_array_length(after_core->'event'),jsonb_array_length(after_core->'release_check'),jsonb_array_length(planned),fingerprint;
+  RAISE NOTICE '% public terms (% observed concepts, % extra); hm.term_closure holds % rows for this release.',term_count,
+    cardinality(public_terms)-cardinality(extra_terms),cardinality(extra_terms),(SELECT count(*) FROM hm.term_closure WHERE release=r);
   RAISE NOTICE 'Warnings: %. Consent/eligibility and baseline configuration are never invented. Existing release checks are not re-certified.',warnings;
 END
 $refresh$;

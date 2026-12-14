@@ -444,6 +444,12 @@ MaxTerms = Annotated[
     typer.Option("--max-terms", envvar="BDC_SYNTHETIC_MAX_TERMS", min=1, max=500,
                  help="Most terms the release may have (synthetic.max_terms); more stops step 01."),
 ]
+ExtraTerms = Annotated[
+    str | None,
+    typer.Option("--extra-terms", envvar="BDC_SYNTHETIC_EXTRA_TERMS", show_default=False,
+                 help="Comma-separated CURIEs to publish besides the release's observed concepts (synthetic.extra_terms), "
+                      "for example MONDO:0005015. Use the same value for steps 01 and 02."),
+]
 LockTimeout = Annotated[
     str, typer.Option("--lock-timeout", help="How long to wait for a table lock, e.g. 10s (lock_timeout).")
 ]
@@ -526,6 +532,7 @@ def process_01_refresh_index(
     password: LoadPassword = DEFAULT_PASSWORD,
     noise_key: NoiseKey = None,
     max_terms: MaxTerms = process01.DEFAULT_MAX_TERMS,
+    extra_terms: ExtraTerms = None,
     lock_timeout: LockTimeout = process01.DEFAULT_LOCK_TIMEOUT,
     statement_timeout: StatementTimeout = None,
     yes: ConfirmYes = False,
@@ -544,7 +551,7 @@ def process_01_refresh_index(
     def action() -> None:
         result = process01.refresh_index(
             ConnectionSettings(host, port, user, password), release, log_dir, noise_key=noise_key, confirm=True,
-            accept_demo_republication=True, max_terms=max_terms, lock_timeout=lock_timeout,
+            accept_demo_republication=True, max_terms=max_terms, extra_terms=extra_terms, lock_timeout=lock_timeout,
             statement_timeout=statement_timeout,
         )
         for warning in result.warnings:
@@ -563,6 +570,7 @@ def process_01_refresh_index_fast(
     password: LoadPassword = DEFAULT_PASSWORD,
     noise_key: NoiseKey = None,
     max_terms: MaxTerms = process01.DEFAULT_MAX_TERMS,
+    extra_terms: ExtraTerms = None,
     lock_timeout: LockTimeout = process01.DEFAULT_LOCK_TIMEOUT,
     statement_timeout: StatementTimeout = None,
     yes: ConfirmYes = False,
@@ -581,7 +589,7 @@ def process_01_refresh_index_fast(
     def action() -> None:
         result = process01_fast.refresh_index_fast(
             ConnectionSettings(host, port, user, password), release, log_dir, noise_key=noise_key, confirm=True,
-            accept_demo_republication=True, max_terms=max_terms, lock_timeout=lock_timeout,
+            accept_demo_republication=True, max_terms=max_terms, extra_terms=extra_terms, lock_timeout=lock_timeout,
             statement_timeout=statement_timeout,
         )
         for warning in result.warnings:
@@ -598,6 +606,7 @@ def process_02_refresh_catalog(
     port: Port = DEFAULT_PORT,
     user: LoadUser = DEFAULT_LOAD_USER,
     password: LoadPassword = DEFAULT_PASSWORD,
+    extra_terms: ExtraTerms = None,
     lock_timeout: LockTimeout = process02.DEFAULT_LOCK_TIMEOUT,
     log_dir: LogDir = Path(DEFAULT_LOG_DIR),
 ) -> None:
@@ -610,7 +619,8 @@ def process_02_refresh_catalog(
 
     def action() -> None:
         result = process02.refresh_catalog(
-            ConnectionSettings(host, port, user, password), release, log_dir, lock_timeout=lock_timeout
+            ConnectionSettings(host, port, user, password), release, log_dir, extra_terms=extra_terms,
+            lock_timeout=lock_timeout,
         )
         typer.echo(f"release {result.release}: {result.summary()}; logs in {result.run_dir}")
 
@@ -674,6 +684,7 @@ def process_all_command(
     password: LoadPassword = DEFAULT_PASSWORD,
     noise_key: NoiseKey = None,
     max_terms: MaxTerms = process01.DEFAULT_MAX_TERMS,
+    extra_terms: ExtraTerms = None,
     lock_timeout: LockTimeout = process01.DEFAULT_LOCK_TIMEOUT,
     statement_timeout: StatementTimeout = None,
     audit_statement_timeout: Annotated[
@@ -698,7 +709,7 @@ def process_all_command(
     def action() -> None:
         result = process_all_module.process_all(
             ConnectionSettings(host, port, user, password), release, log_dir, noise_key=noise_key, confirm=True,
-            accept_demo_republication=True, max_terms=max_terms, lock_timeout=lock_timeout,
+            accept_demo_republication=True, max_terms=max_terms, extra_terms=extra_terms, lock_timeout=lock_timeout,
             statement_timeout=statement_timeout,
             audit_statement_timeout=audit_statement_timeout, fast=fast,
         )
@@ -716,6 +727,7 @@ def process_refresh_command(
     password: LoadPassword = DEFAULT_PASSWORD,
     noise_key: NoiseKey = None,
     max_terms: MaxTerms = process01.DEFAULT_MAX_TERMS,
+    extra_terms: ExtraTerms = None,
     lock_timeout: LockTimeout = process01.DEFAULT_LOCK_TIMEOUT,
     statement_timeout: StatementTimeout = None,
     fast: Annotated[
@@ -737,7 +749,7 @@ def process_refresh_command(
     def action() -> None:
         result = process_all_module.process_refresh(
             ConnectionSettings(host, port, user, password), release, log_dir, noise_key=noise_key, confirm=True,
-            accept_demo_republication=True, max_terms=max_terms, lock_timeout=lock_timeout,
+            accept_demo_republication=True, max_terms=max_terms, extra_terms=extra_terms, lock_timeout=lock_timeout,
             statement_timeout=statement_timeout, fast=fast,
         )
         _echo_steps(result, False)

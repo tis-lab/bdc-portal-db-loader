@@ -39,17 +39,18 @@ REPORT_STEPS = STEPS[2:]           # read-only
 
 
 def _refresh_steps(settings: ConnectionSettings, release_dir: Path, *, noise_key: str | None, confirm: bool,
-                   accept_demo_republication: bool, max_terms: int, lock_timeout: str,
-                   statement_timeout: str | None, fast: bool) -> list[Step]:
+                   accept_demo_republication: bool, max_terms: int, extra_terms: str | None,
+                   lock_timeout: str, statement_timeout: str | None, fast: bool) -> list[Step]:
     return [
         (step01_fast.COMMAND if fast else step01.COMMAND,
          lambda logs: (step01_fast.refresh_index_fast if fast else step01.refresh_index)(
              settings, release_dir, logs, noise_key=noise_key, confirm=confirm,
              accept_demo_republication=accept_demo_republication, max_terms=max_terms,
-             lock_timeout=lock_timeout, statement_timeout=statement_timeout),
+             extra_terms=extra_terms, lock_timeout=lock_timeout, statement_timeout=statement_timeout),
          lambda r: r.summary()),
         (step02.COMMAND,
-         lambda logs: step02.refresh_catalog(settings, release_dir, logs, lock_timeout=lock_timeout),
+         lambda logs: step02.refresh_catalog(settings, release_dir, logs, extra_terms=extra_terms,
+                                             lock_timeout=lock_timeout),
          lambda r: r.summary()),
     ]
 
@@ -75,6 +76,7 @@ def process_all(
     confirm: bool = False,
     accept_demo_republication: bool = False,
     max_terms: int = step01.DEFAULT_MAX_TERMS,
+    extra_terms: str | None = None,
     lock_timeout: str = step01.DEFAULT_LOCK_TIMEOUT,
     statement_timeout: str | None = None,
     audit_statement_timeout: str = step04.DEFAULT_STATEMENT_TIMEOUT,
@@ -87,7 +89,8 @@ def process_all(
     source = resolve_release(release_dir)
     steps = _refresh_steps(settings, source.path, noise_key=noise_key, confirm=confirm,
                            accept_demo_republication=accept_demo_republication, max_terms=max_terms,
-                           lock_timeout=lock_timeout, statement_timeout=statement_timeout, fast=fast)
+                           extra_terms=extra_terms, lock_timeout=lock_timeout,
+                           statement_timeout=statement_timeout, fast=fast)
     steps += _report_steps(settings, source.path, audit_statement_timeout=audit_statement_timeout)
     return run_steps(COMMAND, source.name, log_dir, steps)
 
@@ -101,6 +104,7 @@ def process_refresh(
     confirm: bool = False,
     accept_demo_republication: bool = False,
     max_terms: int = step01.DEFAULT_MAX_TERMS,
+    extra_terms: str | None = None,
     lock_timeout: str = step01.DEFAULT_LOCK_TIMEOUT,
     statement_timeout: str | None = None,
     fast: bool = False,
@@ -110,7 +114,8 @@ def process_refresh(
     source = resolve_release(release_dir)
     steps = _refresh_steps(settings, source.path, noise_key=noise_key, confirm=confirm,
                            accept_demo_republication=accept_demo_republication, max_terms=max_terms,
-                           lock_timeout=lock_timeout, statement_timeout=statement_timeout, fast=fast)
+                           extra_terms=extra_terms, lock_timeout=lock_timeout,
+                           statement_timeout=statement_timeout, fast=fast)
     return run_steps(REFRESH_COMMAND, source.name, log_dir, steps)
 
 
