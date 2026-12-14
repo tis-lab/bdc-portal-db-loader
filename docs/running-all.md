@@ -130,6 +130,25 @@ the project's environment and can be called directly:
 uv run db-loader -v load-all --release data/release/2026-11-15-SYNTH-V1
 ```
 
+## Public terms and the term closure
+
+`hm.term_closure` can hold far more ancestors than a release should publish (the full Monarch KG
+closure of V2 has 798 ancestors with an observed descendant). The public terms are only:
+
+- the release's **observed concepts**: every concept in `hm.event`, and
+- any **`--extra-terms`** (comma-separated CURIEs), if they have an observed descendant.
+
+The closure is still used to find descendants, so a public term such as `ATC:A10` includes events
+coded with `ATC:A10A`; other ancestors get no `term_member`, public rows or catalog terms. `--max-terms`
+limits these public terms, not every ancestor in the closure. Give steps 01 and 02 the same
+`--extra-terms` (`process-all` and `process-refresh` do this for you); step 02 stops with a mismatch
+message if they differ.
+
+```sh
+uv run db-loader process-all --release data/release/2026-12-11-SYNTH-V2 --fast --max-terms 300 \
+    --extra-terms MONDO:0005015 --yes
+```
+
 ## If a step fails
 
 Both commands stop at the first step that fails, print which one, and exit with 1. The
@@ -191,6 +210,7 @@ Both commands:
 | `--noise-key` | `BDC_SYNTHETIC_NOISE_KEY` | (required) | the secret for noising counts, 32+ characters; prefer the variable |
 | `--fast` | | off | the fast first step (same results) |
 | `--max-terms` | `BDC_SYNTHETIC_MAX_TERMS` | `100` | most terms a release may have (1-500); V2 needs 271+ |
+| `--extra-terms` | `BDC_SYNTHETIC_EXTRA_TERMS` | none | CURIEs to publish besides the observed concepts, e.g. `MONDO:0005015,HP:0000822`; give the same value to steps 01 and 02 |
 | `--lock-timeout` | | `10s` | how long to wait if another session is using the tables |
 | `--statement-timeout` | | none | longest the first step may run, e.g. `30min` |
 | `--audit-statement-timeout` | | `60s` | longest each audit query may run |

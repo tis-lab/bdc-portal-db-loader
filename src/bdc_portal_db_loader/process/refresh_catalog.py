@@ -41,6 +41,8 @@ from bdc_portal_db_loader.loaders.common import lock_release
 from bdc_portal_db_loader.process.common import (
     capture_notices,
     core_fingerprint,
+    parse_extra_terms,
+    public_terms,
     set_local,
 )
 from bdc_portal_db_loader.runlog import RunLog
@@ -81,7 +83,7 @@ WITH studies AS (
     CROSS JOIN (SELECT %(meta)s::jsonb AS source_meta) m
 ), terms AS (
   SELECT coalesce(jsonb_agg(jsonb_build_object('curie',concept,'class',cls) ORDER BY concept COLLATE "C"),'[]') AS body FROM (
-    SELECT c.ancestor concept,min(e.source_class) cls FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant WHERE c.release=%(release)s AND e.concept<>'N/A' GROUP BY c.ancestor) q
+    SELECT c.ancestor concept,min(e.source_class) cls FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant WHERE c.release=%(release)s AND e.concept<>'N/A' AND c.ancestor=ANY(%(public_terms)s::text[]) GROUP BY c.ancestor) q
 ), closure_data AS (
   SELECT coalesce(jsonb_agg(jsonb_build_object('ancestor',ancestor,'descendant',descendant) ORDER BY ancestor COLLATE "C",descendant COLLATE "C"),'[]') AS body
     FROM hm.term_closure WHERE release=%(release)s
@@ -108,7 +110,7 @@ FROM studies, terms, closure_data, availability, warnings
 CHECK_PUBLISHED = """
 WITH terms AS (
   SELECT DISTINCT c.ancestor AS curie FROM hm.term_closure c JOIN hm.event e ON e.release=c.release AND e.concept=c.descendant
-  WHERE c.release=%(release)s AND e.concept<>'N/A'
+  WHERE c.release=%(release)s AND e.concept<>'N/A' AND c.ancestor=ANY(%(public_terms)s::text[])
 ), published AS (
   SELECT filter_terms[1] AS curie FROM hm.public_summary WHERE release=%(release)s AND cardinality(filter_terms)=1
 )
@@ -215,6 +217,7 @@ def refresh_catalog(
     release_dir: str | Path,
     log_dir: str | Path,
     *,
+    extra_terms: str | None = None,
     lock_timeout: str = DEFAULT_LOCK_TIMEOUT,
     command: str = COMMAND,
 ) -> RefreshCatalogResult:
@@ -223,6 +226,7 @@ def refresh_catalog(
     source = resolve_release(release_dir)
     release = source.name
     params = {"release": release}
+    extras = parse_extra_terms(extra_terms)
     with RunLog(log_dir, command) as run_log:
         result = RefreshCatalogResult(release=release, run_dir=run_log.dir)
         log.info("%s for release %s as %s", SQL_FILE, release, settings.describe())
@@ -232,7 +236,10 @@ def refresh_catalog(
             with conn.transaction():
                 conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 lock_release(conn, release)
-                public_rows, differing = conn.execute(CHECK_PUBLISHED, params).fetchone()
+                # The public terms, as in process-01: observed concepts plus the extra terms. Pass the same
+                # --extra-terms as process-01 was run with, or the check below reports a mismatch.
+                hm_params = {**params, "public_terms": public_terms(conn, release, extras)}
+                public_rows, differing = conn.execute(CHECK_PUBLISHED, hm_params).fetchone()
                 if not public_rows:
                     raise LoaderError(
                         f"release {release} has nothing in hm.public_summary: run process-01-refresh-index first "
@@ -250,7 +257,7 @@ def refresh_catalog(
                     (meta,) = conn.execute(STUDY_META_FILES, {"lines": lines}).fetchone()
                 result.study_label_files = len(files)
                 fingerprint, _ = core_fingerprint(conn, release)
-                (payload,) = conn.execute(PAYLOAD, {**params, "meta": json.dumps(meta),
+                (payload,) = conn.execute(PAYLOAD, {**hm_params, "meta": json.dumps(meta),
                                                     "fingerprint": fingerprint}).fetchone()
         result.handoff = payload
         result.core_fingerprint = payload["core_fingerprint"]

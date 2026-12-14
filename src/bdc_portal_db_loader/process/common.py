@@ -9,10 +9,13 @@ are logged; result sets are returned (and printed by the CLI).
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 import psycopg
+
+from bdc_portal_db_loader.errors import LoaderError
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +31,33 @@ def set_local(conn: psycopg.Connection, settings: dict[str, str | None]) -> None
             continue
         conn.execute("SELECT set_config(%s, %s, true)", (name, value))
         log.debug("set %s = %s", name, "(hidden)" if name in SECRET_SETTINGS else value)
+
+
+# The loaders' CURIE pattern (01_refresh_index.sql's synthetic.extra_terms check).
+_CURIE = re.compile(r"[A-Za-z][A-Za-z0-9._-]*:[^\s|*?]+")
+
+OBSERVED_CONCEPTS = """
+SELECT DISTINCT concept FROM hm.event
+WHERE release=%(release)s AND concept IS NOT NULL AND concept<>'N/A' ORDER BY concept
+"""
+
+
+def parse_extra_terms(text: str | None) -> list[str]:
+    """The comma-separated CURIEs of --extra-terms / synthetic.extra_terms, sorted and without
+    duplicates; LoaderError if one is not a CURIE. None or an empty string is no extra terms."""
+    terms = sorted({t.strip() for t in (text or "").split(",") if t.strip()})
+    for term in terms:
+        if not _CURIE.fullmatch(term):
+            raise LoaderError(f"--extra-terms must be comma-separated CURIEs, such as MONDO:0005015; got {term!r}")
+    return terms
+
+
+def public_terms(conn: psycopg.Connection, release: str, extra_terms: list[str]) -> list[str]:
+    """The terms a release publishes: its observed concepts (those in hm.event) plus the extra
+    terms. hm.term_closure may hold many more ancestors; they are used to find descendants but
+    are not public terms. The same set as the DO block's public_terms in 01_refresh_index.sql."""
+    observed = [row[0] for row in conn.execute(OBSERVED_CONCEPTS, {"release": release}).fetchall()]
+    return sorted(set(observed) | set(extra_terms))
 
 
 def capture_notices(conn: psycopg.Connection, step: str) -> list[str]:

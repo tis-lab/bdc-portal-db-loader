@@ -29,6 +29,7 @@ uv run db-loader load-measurement-observation --release $R   # as rebuild_job, a
 uv run db-loader load-procedure --release $R     # as rebuild_job, after load-participant
 uv run db-loader load-checks --release $R        # DEVELOPMENT ONLY: marks every release check passed, unverified
 uv run db-loader load-all --release $R           # all of the load-* steps above, in that order
+uv run db-loader load-term-closure --release $R --closure term_closure.csv   # rebuild_job; see docs/term-closure.md
 uv run db-loader process-all --release $R        # SYNTHETIC ONLY: db/sql/synthetic 01-04 (needs BDC_SYNTHETIC_NOISE_KEY)
 uv run db-loader process-all --fast --release $R # the same, with the fast step 01 (seconds instead of tens of minutes)
 uv run db-loader process-refresh --fast --release $R  # only steps 01-02 (they change data)
