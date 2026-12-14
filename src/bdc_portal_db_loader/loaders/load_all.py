@@ -5,7 +5,8 @@
 3. load-drug-exposure
 4. load-measurement-observation
 5. load-procedure
-6. load-checks (DEVELOPMENT ONLY: records every release check as passed, unverified;
+6. load-term-closure (left out with kg=None)
+7. load-checks (DEVELOPMENT ONLY: records every release check as passed, unverified;
    left out with include_checks=False)
 
 Each step is its own transaction, exactly as when its command runs alone. When a step
@@ -37,6 +38,8 @@ from bdc_portal_db_loader.loaders.measurement_observation import MEASUREMENT_OBS
 from bdc_portal_db_loader.loaders.participant import load_participants
 from bdc_portal_db_loader.loaders.procedure import PROCEDURE
 from bdc_portal_db_loader.loaders.release_check import record_checks_passed
+from bdc_portal_db_loader.loaders.term_closure import COMMAND as TERM_CLOSURE_STEP
+from bdc_portal_db_loader.loaders.term_closure import DEFAULT_KG, load_term_closure
 from bdc_portal_db_loader.runlog import RunLog
 from bdc_portal_db_loader.settings import DEFAULT_BATCH_SIZE, ConnectionSettings
 from bdc_portal_db_loader.sources import resolve_release
@@ -45,7 +48,7 @@ log = logging.getLogger(__name__)
 
 EVENT_STEPS = (CONDITION, DRUG_EXPOSURE, MEASUREMENT_OBSERVATION, PROCEDURE)
 CHECKS_STEP = "load-checks"
-STEPS = ("load-participant", *(c.command for c in EVENT_STEPS), CHECKS_STEP)
+STEPS = ("load-participant", *(c.command for c in EVENT_STEPS), TERM_CLOSURE_STEP, CHECKS_STEP)
 
 
 @dataclass
@@ -101,10 +104,12 @@ def load_all(
     *,
     batch_size: int = DEFAULT_BATCH_SIZE,
     include_checks: bool = True,
+    kg: str | None = DEFAULT_KG,
 ) -> LoadAllResult:
     """Run every implemented load of the release in release_dir (its name is the folder's
     name) in order, stopping at the first that fails. Returns each step's result; never
-    raises for a failed step (see result.ok)."""
+    raises for a failed step (see result.ok). kg is the Monarch KG for load-term-closure;
+    None leaves that step out."""
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
     source = resolve_release(release_dir)  # a bad path fails here, before any step
@@ -122,6 +127,12 @@ def load_all(
             lambda logs, c=event_class: load_events(c, settings, release_dir, logs, batch_size=batch_size),
             lambda r: f"{r.written} {r.class_name} events loaded, {r.failures} skipped record(s)",
         ))
+    if kg is not None:
+        steps.append((
+            TERM_CLOSURE_STEP,
+            lambda logs: load_term_closure(settings, release_dir, logs, kg=kg),
+            lambda r: f"{r.rows} closure rows, {len(r.dropped)} pairs across classes left out",
+        ))
     if include_checks:
         steps.append((
             CHECKS_STEP,
@@ -129,6 +140,8 @@ def load_all(
             lambda r: f"{len(r.recorded)} release checks recorded as passed, NOT verified",
         ))
 
+    if kg is None:
+        log.info("load-term-closure left out")
     if not include_checks:
         log.info("load-checks left out")
     return run_steps("load-all", release, log_dir, steps)

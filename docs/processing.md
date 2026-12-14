@@ -79,7 +79,8 @@ given, the release has participants, every attribute and event belongs to a part
 demographics and statuses are known values, no term spans two classes, and there are no
 more than `--max-terms` terms. Then, in one transaction:
 
-- adds a self-edge to `hm.term_closure` for every concept with events (existing edges stay);
+- adds a self-edge to `hm.term_closure` for every concept with events (existing edges, from
+  `load-term-closure`, stay);
 - rebuilds `hm.term_member` (who has each term, per status rule) and `hm.group_range`;
 - rebuilds `hm.public_summary`: an overview row, a row per term and a row per pair of terms,
   each with a noised count (fewer than 10 participants: `BELOW_MIN_COUNT`; a count that would

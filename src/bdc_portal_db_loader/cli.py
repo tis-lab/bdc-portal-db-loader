@@ -29,6 +29,7 @@ from bdc_portal_db_loader.loaders.measurement_observation import MEASUREMENT_OBS
 from bdc_portal_db_loader.loaders.participant import load_participants
 from bdc_portal_db_loader.loaders.procedure import PROCEDURE
 from bdc_portal_db_loader.loaders.release_check import CHECK_NAMES, record_checks_passed
+from bdc_portal_db_loader.loaders.term_closure import DEFAULT_KG, load_term_closure
 from bdc_portal_db_loader.process import audit_index_age as process04
 from bdc_portal_db_loader.process import process_all as process_all_module
 from bdc_portal_db_loader.process import refresh_catalog as process02
@@ -94,6 +95,11 @@ ReleaseDir = Annotated[
     typer.Option("--release", envvar="BDC_RELEASE", show_default=False,
                  help="The release's folder, absolute or relative to the current directory. Its name (the path's "
                       "last segment) is the release name."),
+]
+Kg = Annotated[
+    str,
+    typer.Option("--kg", envvar="BDC_MONARCH_KG",
+                 help="Monarch KG DuckDB file for the term closure: a dated release's URL, or a local path."),
 ]
 BatchSize = Annotated[
     int, typer.Option("--batch-size", envvar="BDC_BATCH_SIZE", min=1, help="Records inserted per statement.")
@@ -344,6 +350,33 @@ for _event_class in EVENT_CLASSES:
     app.command(_event_class.command)(_event_command(_event_class))
 
 
+@app.command("load-term-closure")
+def load_term_closure_command(
+    release: ReleaseDir,
+    host: Host = DEFAULT_HOST,
+    port: Port = DEFAULT_PORT,
+    user: LoadUser = DEFAULT_LOAD_USER,
+    password: LoadPassword = DEFAULT_PASSWORD,
+    kg: Kg = DEFAULT_KG,
+    log_dir: LogDir = Path(DEFAULT_LOG_DIR),
+) -> None:
+    """Build the release's hm.term_closure from a pinned Monarch KG release.
+
+    Pairs each concept with events in the release with the concepts with events under it in the KG, so a search on
+    diabetes mellitus finds type 2 diabetes. Pairs across BDC-HM classes are left out and logged. Replaces the
+    release's closure rows. Run it after the event loads and before process-01.
+    """
+
+    def action() -> None:
+        result = load_term_closure(ConnectionSettings(host, port, user, password), release, log_dir, kg=kg)
+        typer.echo(
+            f"release {result.release}: {result.rows} closure rows ({result.pairs} pairs, {result.concepts} self "
+            f"rows), {len(result.dropped)} pairs across classes left out; logs in {result.run_dir}"
+        )
+
+    _run(action)
+
+
 @app.command("load-checks")
 def load_checks(
     release: ReleaseDir,
@@ -388,6 +421,10 @@ def load_all_command(
     user: LoadUser = DEFAULT_LOAD_USER,
     password: LoadPassword = DEFAULT_PASSWORD,
     batch_size: BatchSize = DEFAULT_BATCH_SIZE,
+    kg: Kg = DEFAULT_KG,
+    skip_term_closure: Annotated[
+        bool, typer.Option("--skip-term-closure", help="Leave out load-term-closure (e.g. with no network).")
+    ] = False,
     skip_checks: Annotated[
         bool, typer.Option("--skip-checks", help="Leave out load-checks (the development-only step).")
     ] = False,
@@ -395,7 +432,7 @@ def load_all_command(
     log_dir: LogDir = Path(DEFAULT_LOG_DIR),
 ) -> None:
     """Run every implemented load of a release: participants, conditions, drug exposures, measurement observations,
-    procedures, then load-checks.
+    procedures, the term closure, then load-checks.
 
     Starts the release over (load-participant drops everything loaded for it). Each step is its own transaction; the
     first that fails stops the rest, and the steps before it stay committed. load-checks is DEVELOPMENT ONLY: it
@@ -413,6 +450,7 @@ def load_all_command(
         result = load_all(
             ConnectionSettings(host, port, user, password), release, log_dir,
             batch_size=batch_size, include_checks=not skip_checks,
+            kg=None if skip_term_closure else kg,
         )
         for step in result.steps:
             typer.echo(f"  {step.command}: {step.summary}", err=not step.ok)

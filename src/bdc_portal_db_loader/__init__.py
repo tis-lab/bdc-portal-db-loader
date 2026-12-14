@@ -23,6 +23,10 @@ from bdc_portal_db_loader.loaders.release_check import (
     ReleaseCheckResult,
     record_checks_passed,
 )
+from bdc_portal_db_loader.loaders.term_closure import (
+    TermClosureResult,
+    load_term_closure,
+)
 from bdc_portal_db_loader.process.audit_index_age import audit_index_age
 from bdc_portal_db_loader.process.process_all import (
     process_all,
@@ -44,6 +48,7 @@ __all__ = [
     "LoadAllResult",
     "LoaderError",
     "ReleaseCheckResult",
+    "TermClosureResult",
     "TruncateReport",
     "ParticipantLoadResult",
     "audit_index_age",
@@ -55,6 +60,7 @@ __all__ = [
     "load_measurement_observations",
     "load_participants",
     "load_procedures",
+    "load_term_closure",
     "main",
     "process_all",
     "process_refresh",

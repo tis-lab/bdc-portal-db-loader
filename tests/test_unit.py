@@ -186,3 +186,58 @@ def test_process_command_names_follow_the_files():
 
     files = sorted(p.stem for p in SYNTHETIC_DIR.glob("*.sql"))
     assert list(STEPS) == ["process-" + f.replace("_", "-") for f in files]
+
+
+def _kg(path, closure):
+    """A DuckDB file with the Monarch KG's closure table (subject_id under object_id)."""
+    import duckdb
+
+    con = duckdb.connect(str(path))
+    con.execute("CREATE TABLE closure (subject_id VARCHAR, predicate_id VARCHAR, object_id VARCHAR)")
+    if closure:
+        con.executemany("INSERT INTO closure VALUES (?, 'rdfs:subClassOf', ?)", closure)
+    con.close()
+    return str(path)
+
+
+def test_kg_pairs_keep_concept_pairs_only(tmp_path):
+    from bdc_portal_db_loader.loaders.term_closure import kg_pairs
+
+    kg = _kg(tmp_path / "kg.duckdb", [
+        ("MONDO:0005148", "MONDO:0005015"),  # type 2 diabetes under diabetes mellitus
+        ("MONDO:0005015", "MONDO:0000001"),  # diabetes under disease: disease isn't a concept
+        ("MONDO:0005148", "MONDO:0000001"),
+        ("MONDO:0005015", "MONDO:0005015"),  # the KG's own self rows aren't repeated
+        ("HP:0000822", "HP:0000118"),
+    ])
+    # Prefixes match case-insensitively; the concept's spelling is kept.
+    assert kg_pairs(kg, ["MONDO:0005015", "mondo:0005148", "HP:0000822", "OMOP:1"]) == [
+        ("MONDO:0005015", "mondo:0005148"),
+    ]
+    assert kg_pairs(kg, []) == []
+
+
+def test_kg_pairs_errors(tmp_path):
+    from bdc_portal_db_loader.loaders.term_closure import kg_pairs
+
+    kg = _kg(tmp_path / "kg.duckdb", [])
+    with pytest.raises(LoaderError, match="differ only in prefix case"):
+        kg_pairs(kg, ["MONDO:1", "mondo:1"])
+    with pytest.raises(LoaderError, match="can't open the Monarch KG"):
+        kg_pairs(str(tmp_path / "missing" / "kg.duckdb"), ["MONDO:1"])
+
+
+def test_pairs_across_classes_are_left_out():
+    from bdc_portal_db_loader.loaders.term_closure import same_class_pairs
+
+    classes = {"A": ["Condition"], "B": ["Condition"], "C": ["MeasurementObservation"],
+               "D": ["Condition", "MeasurementObservation"]}
+    kept, dropped = same_class_pairs([("A", "B"), ("A", "C"), ("D", "A"), ("A", "D")], classes)
+    assert kept == [("A", "B")]
+    assert dropped == [("A", "C"), ("D", "A"), ("A", "D")]
+
+
+def test_load_all_runs_the_term_closure_before_the_checks():
+    from bdc_portal_db_loader.loaders.load_all import STEPS
+
+    assert STEPS[-2:] == ("load-term-closure", "load-checks")

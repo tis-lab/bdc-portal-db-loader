@@ -18,12 +18,12 @@ from bdc_portal_db_loader import (
     audit_index_age,
     bootstrap,
     clean,
-    load_all,
     load_conditions,
     load_drug_exposures,
     load_measurement_observations,
     load_participants,
     load_procedures,
+    load_term_closure,
     process_all,
     process_refresh,
     process_report,
@@ -35,6 +35,7 @@ from bdc_portal_db_loader import (
     truncate_all,
     verify_index,
 )
+from bdc_portal_db_loader import load_all as _load_all
 from bdc_portal_db_loader.errors import LoaderError
 from bdc_portal_db_loader.settings import HM_INDEX_DB, METADATA_DB
 
@@ -67,6 +68,29 @@ def database(tmp_path_factory):
     setup(SETUP, ROOT / "db" / "sql" / "setup")
     setup(SETUP, ROOT / "db" / "sql" / "setup")  # re-runnable
     return tmp_path_factory.mktemp("logs")
+
+
+def _kg(path, closure=()):
+    """A DuckDB file with the Monarch KG's closure table (subject_id under object_id)."""
+    import duckdb
+
+    con = duckdb.connect(str(path))
+    con.execute("CREATE TABLE closure (subject_id VARCHAR, predicate_id VARCHAR, object_id VARCHAR)")
+    if closure:
+        con.executemany("INSERT INTO closure VALUES (?, 'rdfs:subClassOf', ?)", list(closure))
+    con.close()
+    return str(path)
+
+
+# load-all's load-term-closure reads a local KG with an empty closure, not the network.
+EMPTY_KG = Path(__import__("tempfile").mkdtemp()) / "kg.duckdb"
+
+
+def load_all(*args, **kwargs):
+    if not EMPTY_KG.exists():
+        _kg(EMPTY_KG)
+    kwargs.setdefault("kg", str(EMPTY_KG))
+    return _load_all(*args, **kwargs)
 
 
 def query(sql, params=None):
@@ -516,6 +540,7 @@ def test_load_all(database, tmp_path):
         "0 DrugExposure events loaded, 1 skipped record(s)",  # skipped records don't stop load-all
         "1 MeasurementObservation events loaded, 0 skipped record(s)",
         "1 Procedure events loaded, 0 skipped record(s)",
+        "0 closure rows, 0 pairs across classes left out",  # the events have no concepts
         "11 release checks recorded as passed, NOT verified",
     ]
     assert query("SELECT source_class, count(*) FROM hm.event WHERE release = %s GROUP BY 1 ORDER BY 1", (release,)) == [
@@ -524,7 +549,7 @@ def test_load_all(database, tmp_path):
     # Each step's run folder is inside load-all's.
     assert sorted(p.name.split("_", 1)[1] for p in result.run_dir.iterdir() if p.is_dir()) == sorted(STEPS)
     summary = json.loads((result.run_dir / "summary.json").read_text())
-    assert summary["ok"] and len(summary["steps"]) == 6
+    assert summary["ok"] and len(summary["steps"]) == 7
 
     # Without checks; a failing step stops the rest and the earlier steps stay committed.
     skipped = load_all(LOAD, data / release, tmp_path / "logs", include_checks=False)
@@ -536,6 +561,53 @@ def test_load_all(database, tmp_path):
     assert "another load" in locked.failed_step.error
     assert locked.not_run == list(STEPS[1:])
     assert query("SELECT count(*) FROM hm.event WHERE release = %s", (release,)) == [(3,)]  # as before
+
+
+def test_load_term_closure(database, tmp_path):
+    release = "TEST-CLOSURE"
+    data = tmp_path / "release"
+    a = data / release / "A" / "harmonized"
+    a.mkdir(parents=True)
+    (a / "T-Participant.jsonl").write_text(json.dumps({"id": "a1"}) + "\n")
+
+    def cond(id_, concept):
+        return json.dumps({"id": id_, "associated_participant": "a1", "condition_concept": concept,
+                           "condition_status": "PRESENT", "relationship_to_participant": "ONESELF"})
+
+    (a / "T-Condition.jsonl").write_text("\n".join([
+        cond("c1", "MONDO:0005015"),   # diabetes mellitus
+        cond("c2", "MONDO:0005148"),   # type 2 diabetes, under it
+        cond("c3", "HP:0000822"),      # hypertension: no relation to the others
+        cond("c4", "OMOP:1"),          # not in the KG: its self row only
+    ]) + "\n")
+    (a / "T-MeasurementObservation.jsonl").write_text(json.dumps(
+        {"id": "m1", "associated_participant": "a1", "observation_type": "UBERON:1",
+         "value_quantity": {"value_decimal": 1.0}}) + "\n")
+    load_participants(LOAD, data / release, tmp_path / "logs")
+    load_conditions(LOAD, data / release, tmp_path / "logs")
+    load_measurement_observations(LOAD, data / release, tmp_path / "logs")
+
+    kg = _kg(tmp_path / "kg.duckdb", [
+        ("MONDO:0005148", "MONDO:0005015"),
+        ("MONDO:0005148", "MONDO:0000001"),  # disease: no events, so not a term
+        ("MONDO:0005148", "UBERON:1"),       # a Condition under a MeasurementObservation concept: left out
+    ])
+    result = load_term_closure(LOAD, data / release, tmp_path / "logs", kg=kg)
+    expected = [
+        ("HP:0000822", "HP:0000822"),
+        ("MONDO:0005015", "MONDO:0005015"),
+        ("MONDO:0005015", "MONDO:0005148"),
+        ("MONDO:0005148", "MONDO:0005148"),
+        ("OMOP:1", "OMOP:1"),
+        ("UBERON:1", "UBERON:1"),
+    ]
+    assert query("SELECT ancestor, descendant FROM hm.term_closure WHERE release = %s ORDER BY 1, 2", (release,)) == expected
+    assert (result.concepts, result.pairs, result.related, result.rows, result.replaced) == (5, 1, 2, 6, 0)
+    assert result.dropped == [("UBERON:1", "MONDO:0005148")]
+
+    again = load_term_closure(LOAD, data / release, tmp_path / "logs", kg=kg)  # replaces, doesn't add
+    assert (again.rows, again.replaced) == (6, 6)
+    assert query("SELECT count(*) FROM hm.term_closure WHERE release = %s", (release,)) == [(6,)]
 
 
 def test_release_folder_without_participants_changes_nothing(database, tmp_path):
@@ -551,7 +623,7 @@ def test_release_folder_without_participants_changes_nothing(database, tmp_path)
         load_participants(LOAD, tmp_path / "wrong" / release, tmp_path / "logs")
     assert query("SELECT participant_id FROM hm.participant_ordinal WHERE release = %s", (release,)) == [("a1",)]
     failed = load_all(LOAD, tmp_path / "wrong" / release, tmp_path / "logs", include_checks=False)
-    assert failed.failed_step.command == "load-participant" and len(failed.not_run) == 4
+    assert failed.failed_step.command == "load-participant" and len(failed.not_run) == 5
     assert query("SELECT count(*) FROM hm.participant_ordinal WHERE release = %s", (release,)) == [(1,)]
 
 

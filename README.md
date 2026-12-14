@@ -27,6 +27,7 @@ uv run db-loader load-condition --release $R     # as rebuild_job, after load-pa
 uv run db-loader load-drug-exposure --release $R # as rebuild_job, after load-participant
 uv run db-loader load-measurement-observation --release $R   # as rebuild_job, after load-participant
 uv run db-loader load-procedure --release $R     # as rebuild_job, after load-participant
+uv run db-loader load-term-closure --release $R  # as rebuild_job, after the event loads: hm.term_closure from Monarch KG
 uv run db-loader load-checks --release $R        # DEVELOPMENT ONLY: marks every release check passed, unverified
 uv run db-loader load-all --release $R           # all of the load-* steps above, in that order
 uv run db-loader process-all --release $R        # SYNTHETIC ONLY: db/sql/synthetic 01-04 (needs BDC_SYNTHETIC_NOISE_KEY)
@@ -54,7 +55,25 @@ Each option comes from the command line, then its environment variable, then the
 | `--sql-dir` (db-setup) | `BDC_SQL_DIR` | `db/sql/setup` |
 | `--release` (load-*, process-*) | `BDC_RELEASE` | required: the release's folder (see Data) |
 | `--batch-size` (load-*) | `BDC_BATCH_SIZE` | `1000` |
+| `--kg` (load-term-closure, load-all) | `BDC_MONARCH_KG` | Monarch KG 2026-12-02 (a dated URL) |
 | `--log-dir` | `BDC_LOG_DIR` | `logs` |
+
+## load-term-closure
+
+Builds `hm.term_closure`, which lets a search on a concept find the events recorded under
+more specific codes (diabetes mellitus finds type 2 diabetes). It pairs every concept with
+events in the release with every other such concept under it in Monarch KG's closure
+(subclass, part of, has phenotype affecting). Concepts with no events aren't added, so
+process-01's terms stay the release's own concepts and within `--max-terms`. A pair whose two
+concepts are recorded under different BDC-HM classes is left out and logged, since process-01
+refuses a term that spans classes. Concepts the KG doesn't have (OMOP, RxCUI, ATC, ...) get only
+their self row. It replaces the release's closure rows, so it is safe to re-run.
+
+The KG is a DuckDB file read in place over HTTPS (only the parts the query needs are
+fetched, a few seconds). The default is a dated release; change it deliberately, since a new KG
+can change which events a search on a term finds. `load-participant` drops the closure along
+with the rest of the release, so run this after the event loads. `load-all` runs it after
+`load-procedure`, and `--skip-term-closure` leaves it out.
 
 The process commands have more options (noise key, `--fast`, `--max-terms`, timeouts):
 [docs/processing.md](docs/processing.md). Each command lists its own with `--help`.

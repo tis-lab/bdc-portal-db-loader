@@ -3,8 +3,9 @@
 Two commands do everything for one release:
 
 - `load-all` loads the release's files: participants, conditions, drug exposures,
-  measurement observations, procedures, then (development only) marks the release checks
-  as passed.
+  measurement observations, procedures. Then it builds the term closure from a pinned Monarch
+  KG release (`load-term-closure`, which needs network access to the KG) and (development
+  only) marks the release checks as passed.
 - `process-all` builds the search tables and the catalog from what was loaded, then prints
   two reports. **Synthetic data only.** It's the same as `process-refresh` (the two steps that
   change data) followed by `process-report` (the two reports, read-only), which can also be
@@ -182,6 +183,8 @@ Both commands:
 | Option | Environment variable | Default | What it's for |
 |---|---|---|---|
 | `--batch-size` | `BDC_BATCH_SIZE` | `1000` | records sent to the database per statement |
+| `--kg` | `BDC_MONARCH_KG` | Monarch KG 2026-12-02 | Monarch KG DuckDB file for the term closure: a dated release's URL or a local path |
+| `--skip-term-closure` | | off | don't build the term closure (each concept then finds only its own events) |
 | `--skip-checks` | | off | don't mark the release checks as passed |
 
 `process-all` only:

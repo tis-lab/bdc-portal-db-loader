@@ -456,7 +456,8 @@ docs/condition-loading-dev.md instead: it only needs a `HEAD_SQL` and an `EventC
 4. In `cli.py`, remove the class from `NOT_IMPLEMENTED_CLASSES` and add a command with the
    same options as `load-participant`. Export the function from `__init__.py`.
 5. Tables built from several classes (`term_member`, `public_summary`, `term_closure`,
-   `study_baseline`, `release_check`) aren't per-class loads. They need a separate build step, still to be designed.
+   `study_baseline`, `release_check`) aren't per-class loads. `term_closure` has its own step,
+   `load-term-closure`; the others still need one.
 
 ## Later: pure-SQL versions for pgAdmin
 
