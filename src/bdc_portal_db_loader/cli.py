@@ -28,6 +28,7 @@ from bdc_portal_db_loader.loaders.load_all import LoadAllResult, load_all
 from bdc_portal_db_loader.loaders.measurement_observation import MEASUREMENT_OBSERVATION
 from bdc_portal_db_loader.loaders.participant import load_participants
 from bdc_portal_db_loader.loaders.procedure import PROCEDURE
+from bdc_portal_db_loader.loaders import term_closure as term_closure_module
 from bdc_portal_db_loader.loaders.release_check import CHECK_NAMES, record_checks_passed
 from bdc_portal_db_loader.process import audit_index_age as process04
 from bdc_portal_db_loader.process import process_all as process_all_module
@@ -621,6 +622,55 @@ def process_02_refresh_catalog(
         result = process02.refresh_catalog(
             ConnectionSettings(host, port, user, password), release, log_dir, extra_terms=extra_terms,
             lock_timeout=lock_timeout,
+        )
+        typer.echo(f"release {result.release}: {result.summary()}; logs in {result.run_dir}")
+
+    _run(action)
+
+
+@app.command(term_closure_module.COMMAND)
+def load_term_closure_command(
+    release: ReleaseDir,
+    closure: Annotated[
+        Path,
+        typer.Option("--closure", exists=True, dir_okay=False, readable=True, show_default=False,
+                     help="The closure CSV (release, ancestor, descendant), e.g. from bdc-dp-middleware's "
+                          "scripts/build_term_closure.py. Its release must be the --release folder's name."),
+    ],
+    host: Host = DEFAULT_HOST,
+    port: Port = DEFAULT_PORT,
+    user: LoadUser = DEFAULT_LOAD_USER,
+    password: LoadPassword = DEFAULT_PASSWORD,
+    kg_version: Annotated[
+        str | None,
+        typer.Option("--kg-version", envvar="BDC_KG_VERSION", show_default=False,
+                     help="The Monarch KG release the closure was built from, e.g. 2026-12-02; recorded in "
+                          "catalog.release.kg_version."),
+    ] = None,
+    sql_out: Annotated[
+        Path | None,
+        typer.Option("--sql-out", file_okay=False, show_default=False,
+                     help="Don't touch the databases: write load_term_closure_hm.sql and "
+                          "load_term_closure_catalog.sql in this folder instead, to run by hand."),
+    ] = None,
+    lock_timeout: LockTimeout = term_closure_module.DEFAULT_LOCK_TIMEOUT,
+    log_dir: LogDir = Path(DEFAULT_LOG_DIR),
+) -> None:
+    """Load a release's term closure (a CSV built elsewhere) into hm.term_closure and catalog.term_closure.
+
+    Adds the rows that are missing and never deletes, so it can be re-run. Run load-all first (it creates the hm
+    partitions) and process-refresh (it creates the catalog release row), then this, then process-refresh again so the
+    public tables see the closure. Needs the databases and the CSV only, not the Monarch KG.
+    """
+
+    def action() -> None:
+        if sql_out is not None:
+            for path in term_closure_module.write_sql_files(release, closure, sql_out):
+                typer.echo(f"wrote {path}")
+            return
+        result = term_closure_module.load_term_closure(
+            ConnectionSettings(host, port, user, password), release, log_dir, closure=closure,
+            kg_version=kg_version, lock_timeout=lock_timeout,
         )
         typer.echo(f"release {result.release}: {result.summary()}; logs in {result.run_dir}")
 
