@@ -73,9 +73,9 @@ synthetic. Answer `y`, or add `--yes` to skip the question (for scripts).
 
 ## Examples
 
-**A bigger release.** V2 has 271 terms (concepts with events). `process-all` refuses
+**A bigger release.** V2 and V3 have 271 terms (concepts with events). `process-all` refuses
 releases with more terms than `--max-terms` (default 100), as a guard against publishing
-too much, so V2 needs a higher limit (at most 500). `--yes` skips both questions.
+too much, so they need a higher limit (at most 500). `--yes` skips both questions.
 
 ```sh
 uv run db-loader load-all    --release data/release/2026-12-11-SYNTH-V2 --yes
@@ -98,6 +98,15 @@ loaded. (`process-all` doesn't need the checks.)
 
 ```sh
 uv run db-loader load-all --release data/release/2026-11-15-SYNTH-V1 --skip-checks
+```
+
+**Without network access.** `load-all` reads the Monarch KG over the internet for the term
+closure. Offline, give it a downloaded copy, or leave the step out: each concept then finds only its
+own events.
+
+```sh
+uv run db-loader load-all --release data/release/2026-11-15-SYNTH-V1 --kg /data/monarch-kg.duckdb
+uv run db-loader load-all --release data/release/2026-11-15-SYNTH-V1 --skip-term-closure
 ```
 
 **A release folder elsewhere.** `--release` takes any path; only the folder's name matters
@@ -193,7 +202,7 @@ Both commands:
 |---|---|---|---|
 | `--noise-key` | `BDC_SYNTHETIC_NOISE_KEY` | (required) | the secret for noising counts, 32+ characters; prefer the variable |
 | `--fast` | | off | the fast first step (same results) |
-| `--max-terms` | `BDC_SYNTHETIC_MAX_TERMS` | `100` | most terms a release may have (1-500); V2 needs 271+ |
+| `--max-terms` | `BDC_SYNTHETIC_MAX_TERMS` | `100` | most terms a release may have (1-500); V2 and V3 need 271+ |
 | `--lock-timeout` | | `10s` | how long to wait if another session is using the tables |
 | `--statement-timeout` | | none | longest the first step may run, e.g. `30min` |
 | `--audit-statement-timeout` | | `60s` | longest each audit query may run |
@@ -225,5 +234,6 @@ Before the command name (any command):
 
 ## More
 
+- [term-closure-loading.md](term-closure-loading.md): the term closure and the Monarch KG.
 - [processing.md](processing.md): what `process-all` does, step by step.
 - [README.md](../README.md): every command and setting.

@@ -97,4 +97,4 @@ it removes the release's Procedure rows and writes none, and it succeeds (as doe
 - The exact rows (all columns, value columns NULL), counts, notes, problems, and a rerun
   replacing exactly the class's rows.
 
-`test_load_all` now includes a Procedure file and expects six steps.
+`test_load_all` includes a Procedure file.

@@ -106,11 +106,13 @@ V1 = DATA / "2026-11-15-SYNTH-V1"
 needs_v1 = pytest.mark.skipif(not V1.is_dir(), reason=f"sample release {V1.name} not in data/release")
 
 
-def _count_lines(release, pattern):
-    return sum(
-        sum(1 for line in p.open(encoding="utf-8") if line.strip())
-        for p in (DATA / release).glob(f"*/harmonized/{pattern}")
-    )
+def _records(release, class_name):
+    """(study, record) of each line of the sample release's files of a class, e.g.
+    SYNTH-Participant.jsonl, SYNTH1-Participant--data.jsonl or SYNTHETIC.Participant.jsonl."""
+    for path in sorted((DATA / release).glob("*/harmonized/*.jsonl")):
+        if re.split(r"[-.]", path.name)[1] == class_name:
+            with path.open(encoding="utf-8") as lines:
+                yield from ((path.parents[1].name, json.loads(line)) for line in lines if line.strip())
 
 
 @pytest.mark.parametrize("release", RELEASES)
@@ -120,8 +122,9 @@ def test_load_repository_release(database, release):
     second = load_participants(LOAD, DATA / release, database, batch_size=128)
     assert set(second.dropped) == {"participant_ordinal", "participant_attribute", "group_range"}
     assert second.failures == 0
-    expected = _count_lines(release, "*-Participant*.jsonl")
-    assert second.participants == expected
+    participants = {(study, record["id"]) for study, record in _records(release, "Participant")}
+    expected = len(participants)
+    assert expected > 0 and second.participants == expected
     assert query(
         "SELECT count(*), count(DISTINCT ordinal), min(ordinal), max(ordinal) FROM hm.participant_ordinal WHERE release = %s",
         (release,),
@@ -135,13 +138,24 @@ def test_load_repository_release(database, release):
     ranges = query("SELECT research_study_id, consent_group, lo, hi FROM hm.group_range WHERE release = %s ORDER BY lo", (release,))
     assert [r[1] for r in ranges] == [f"{r[0]}.N/A" for r in ranges]
     assert all(ranges[i][3] + 1 == ranges[i + 1][2] for i in range(len(ranges) - 1))
-    # Demography, where the release has it (V1 does, one record per participant).
-    demography = _count_lines(release, "*-Demography*.jsonl")
-    assert sum(s.with_demography for s in second.studies.values()) == demography
-    assert query(
-        "SELECT count(*) FROM hm.participant_attribute WHERE release = %s AND sex IS NOT NULL AND race IS NOT NULL",
+    # Demography, where the release has it. A participant can have several records (V3): sex and
+    # ethnicity are NULL when they disagree, race is the union.
+    values = {participant: (set(), set(), set()) for participant in participants}
+    for study, record in _records(release, "Demography"):
+        sex, ethnicity, race = values[study, record["associated_participant"]]
+        sex.update(filter(None, [record.get("sex")]))
+        ethnicity.update(filter(None, [record.get("ethnicity")]))
+        race.update(record.get("race") or [])
+    demography = {
+        participant: (*(next(iter(v)) if len(v) == 1 else None for v in (sex, ethnicity)), sorted(race) or None)
+        for participant, (sex, ethnicity, race) in values.items()
+    }
+    assert {(study, id_): tuple(row) for study, id_, *row in query(
+        "SELECT research_study_id, participant_id, sex, ethnicity, race"
+        " FROM hm.participant_attribute JOIN hm.participant_ordinal USING (release, ordinal) WHERE release = %s",
         (release,),
-    ) == [(demography,)]
+    )} == demography
+    assert sum(s.with_demography for s in second.studies.values()) == sum(any(v) for v in demography.values())
 
 
 def test_rejected_records_are_logged_and_skipped(database, tmp_path):
@@ -828,9 +842,10 @@ def _generated_release(root, name, seed, participants=150, terms=12):
 
     rng = random.Random(seed)
     release_dir = root / name
-    sexes = ["OMOP:8507", "OMOP:8532", "OMOP:8552", None]
-    ethnicities = ["OMOP:38003563", "OMOP:38003564", None]
-    races = ["OMOP:8527", "OMOP:8516", "OMOP:8515", "OMOP:8557", "OMOP:8657", "OMOP:38003615", "OMOP:45880900", "OMOP:8552"]
+    sexes = ["OMOP:8507", "OMOP:8532", "OMOP:45877986", "OMOP:8552", None]
+    ethnicities = ["OMOP:38003563", "OMOP:38003564", "OMOP:45877986", None]
+    races = ["OMOP:8527", "OMOP:8516", "OMOP:8515", "OMOP:8557", "OMOP:8657", "OMOP:38003615", "OMOP:45880900",
+             "OMOP:45877986", "OMOP:8552"]
     concepts = [f"HP:{i:07d}" for i in range(terms)]
     studies = ["S1", "S2", "S3"]
     ids = []
@@ -993,3 +1008,15 @@ def test_process_refresh_and_report(database, tmp_path):
     failed = process_refresh(LOAD, release_dir, tmp_path / "logs", noise_key=None, confirm=True,
                              accept_demo_republication=True)
     assert not failed.ok and failed.not_run == [REFRESH_STEPS[1]]
+
+
+def test_connections_limit_abandoned_sessions():
+    show = "SELECT current_setting('idle_in_transaction_session_timeout'), current_setting('client_connection_check_interval')"
+    with ADMIN.connect("postgres", autocommit=True) as conn:
+        on_windows = "Visual C++" in conn.execute("SELECT version()").fetchone()[0]
+    expected = ("10min", "0" if on_windows else "5s")
+    with ADMIN.connect("postgres") as conn:
+        assert not conn.autocommit
+        assert conn.execute(show).fetchone() == expected
+        conn.rollback()  # the settings belong to the session, not the transaction
+        assert conn.execute(show).fetchone() == expected

@@ -9,7 +9,8 @@ Implementation notes and design decisions: [README-dev.md](README-dev.md).
 Loading Conditions: [docs/condition-loading.md](docs/condition-loading.md); DrugExposures:
 [docs/drug-exposure-loading.md](docs/drug-exposure-loading.md); MeasurementObservations:
 [docs/measurement-observation-loading.md](docs/measurement-observation-loading.md); Procedures:
-[docs/procedure-loading.md](docs/procedure-loading.md). Processing a loaded release
+[docs/procedure-loading.md](docs/procedure-loading.md); the term closure:
+[docs/term-closure-loading.md](docs/term-closure-loading.md). Processing a loaded release
 (`db/sql/synthetic`): [docs/processing.md](docs/processing.md).
 
 ## Usage
@@ -54,26 +55,9 @@ Each option comes from the command line, then its environment variable, then the
 | `--role-password` (db-bootstrap) | `BDC_ROLE_PASSWORD` | the administrator's password |
 | `--sql-dir` (db-setup) | `BDC_SQL_DIR` | `db/sql/setup` |
 | `--release` (load-*, process-*) | `BDC_RELEASE` | required: the release's folder (see Data) |
-| `--batch-size` (load-*) | `BDC_BATCH_SIZE` | `1000` |
+| `--batch-size` (load-*, except load-term-closure and load-checks) | `BDC_BATCH_SIZE` | `1000` |
 | `--kg` (load-term-closure, load-all) | `BDC_MONARCH_KG` | Monarch KG 2026-12-02 (a dated URL) |
 | `--log-dir` | `BDC_LOG_DIR` | `logs` |
-
-## load-term-closure
-
-Builds `hm.term_closure`, which lets a search on a concept find the events recorded under
-more specific codes (diabetes mellitus finds type 2 diabetes). It pairs every concept with
-events in the release with every other such concept under it in Monarch KG's closure
-(subclass, part of, has phenotype affecting). Concepts with no events aren't added, so
-process-01's terms stay the release's own concepts and within `--max-terms`. A pair whose two
-concepts are recorded under different BDC-HM classes is left out and logged, since process-01
-refuses a term that spans classes. Concepts the KG doesn't have (OMOP, RxCUI, ATC, ...) get only
-their self row. It replaces the release's closure rows, so it is safe to re-run.
-
-The KG is a DuckDB file read in place over HTTPS (only the parts the query needs are
-fetched, a few seconds). The default is a dated release; change it deliberately, since a new KG
-can change which events a search on a term finds. `load-participant` drops the closure along
-with the rest of the release, so run this after the event loads. `load-all` runs it after
-`load-procedure`, and `--skip-term-closure` leaves it out.
 
 The process commands have more options (noise key, `--fast`, `--max-terms`, timeouts):
 [docs/processing.md](docs/processing.md). Each command lists its own with `--help`.
@@ -105,7 +89,7 @@ the same name are the same release.
 release), before changing anything: it would otherwise drop the release and load nothing.
 
 `<release folder>/<study>/harmonized/<prefix><Class><suffix>.jsonl`: one JSON object per
-line, where the prefix (e.g. `SYNTH-`) and the `--` suffix (e.g. `--data`, as in V1's
+line, where the prefix (e.g. `SYNTH-` or `SYNTHETIC.`) and the `--` suffix (e.g. `--data`, as in V1's
 `SYNTH1-Participant--data.jsonl`) are optional. `.tsv` and `.yaml` files are ignored. Files are
 streamed, so memory use does not depend on their size.
 
@@ -120,6 +104,10 @@ streamed, so memory use does not depend on their size.
 - A load is one transaction: if it stops, the release is left as it was. Records the
   database rejects are skipped and logged; the rest are committed. A load of a release
   fails at once if another load of the same release is running.
+- If a command ends abruptly (Ctrl+C, a crash, a lost network), the server ends its session
+  and rolls back: within seconds of the connection closing, or, if the connection still looks
+  open, after 10 minutes without a statement. A server on Windows doesn't notice a closed
+  connection until the statement it is running ends.
 - `load-condition` fills the release's Condition rows of `hm.event`, as
   `db/sql/condition_event.sql` does from a `json_object` table. A rerun replaces those rows
   only. Records with a problem (no id, a list where one value belongs, an age that isn't a
@@ -131,6 +119,11 @@ streamed, so memory use does not depend on their size.
   `db/sql/measurement_observation_event.sql` does, and `load-procedure` for Procedure
   records (no SQL file exists for it; its mapping follows the model's Procedure class). The
   event loads are independent of each other.
+- `load-term-closure` fills `hm.term_closure`, which lets a search on a concept also find the
+  events recorded under more specific codes. It pairs the release's event concepts with each
+  other as a dated Monarch KG release relates them (`--kg`), and replaces the release's closure
+  rows. It needs network access to the KG, or a local copy. Run it after the event loads and
+  before `process-01-refresh-index`: [docs/term-closure-loading.md](docs/term-closure-loading.md).
 - `load-checks` is **for development only**. Like `db/sql/release_check_pass_all.sql`, it
   records all 11 checks of `hm.release_check` as passed for the release (expected and actual
   0) **without checking anything**, so the search API will serve the release. That table is
@@ -151,11 +144,14 @@ streamed, so memory use does not depend on their size.
 3. `load-drug-exposure`
 4. `load-measurement-observation`
 5. `load-procedure`
-6. `load-checks`: development only, see above. It asks once, before anything runs,
+6. `load-term-closure`: needs network access to the Monarch KG (or `--kg` with a local file);
+   `--skip-term-closure` leaves it out.
+7. `load-checks`: development only, see above. It asks once, before anything runs,
    unless `--yes`; `--skip-checks` leaves it out.
 
 It takes the load commands' options (`--host`, `--port`, `--user`, `--password`,
-`--release`, `--batch-size`, `--log-dir`) plus `--skip-checks` and `--yes`.
+`--release`, `--batch-size`, `--log-dir`) plus `--kg`, `--skip-term-closure`, `--skip-checks` and
+`--yes`.
 
 - Each step is its own transaction, as when run alone. The first step that fails stops
   load-all: the steps before it stay committed, the failed one changed nothing, and the
@@ -169,8 +165,9 @@ It takes the load commands' options (`--host`, `--port`, `--user`, `--password`,
     load-drug-exposure: 1000 DrugExposure events loaded, 0 skipped record(s)
     load-measurement-observation: 30648 MeasurementObservation events loaded, 0 skipped record(s)
     load-procedure: 0 Procedure events loaded, 0 skipped record(s)
+    load-term-closure: 55 closure rows, 0 pairs across classes left out
     load-checks: 11 release checks recorded as passed, NOT verified
-  release 2026-11-15-SYNTH-V1: 6 steps done; logs in logs\2026-...Z_load-all
+  release 2026-11-15-SYNTH-V1: 7 steps done; logs in logs\2026-...Z_load-all
   ```
 
   V1 has no Procedure files: that step warns and writes nothing, which isn't a failure.
@@ -178,7 +175,7 @@ It takes the load commands' options (`--host`, `--port`, `--user`, `--password`,
 - Logs: one `<UTC time>_load-all` folder, with each step's usual run folder inside it.
   Its `run.log` has every step's log, and its `summary.json` has each step's result.
 - From Python: `load_all(settings, release_dir, log_dir, batch_size=...,
-  include_checks=True)` returns a `LoadAllResult` (`ok`, `steps`, `failed_step`,
+  include_checks=True, kg=...)` (`kg=None` leaves out the term closure) returns a `LoadAllResult` (`ok`, `steps`, `failed_step`,
   `not_run`) and doesn't ask for confirmation or raise when a step fails.
 
 ## Processing (process-*)

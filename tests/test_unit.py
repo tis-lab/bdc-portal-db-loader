@@ -29,6 +29,8 @@ SQL_DIR = Path(__file__).parents[1] / "db" / "sql" / "setup"
         ("SYNTH-Observation.jsonl", "Observation", True),
         ("SYNTH-NotParticipant.jsonl", "Participant", False),
         ("SYNTH1-Participant--data.jsonl", "Participant", True),
+        ("SYNTHETIC.Participant.jsonl", "Participant", True),
+        ("SYNTHETIC.MeasurementObservation.jsonl", "Observation", False),
         ("SYNTH1-Participant--data.yaml", "Participant", False),
         ("SYNTH1-MeasurementObservation--data.jsonl", "Observation", False),
         ("SYNTH1-MeasurementObservationSet--data.jsonl", "MeasurementObservation", False),

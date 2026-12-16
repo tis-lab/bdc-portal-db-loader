@@ -7,9 +7,12 @@ Function can do the same from its app settings.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, replace
 
 import psycopg
+
+log = logging.getLogger(__name__)
 
 # Defaults used when neither an option nor an environment variable gives a value.
 DEFAULT_HOST = "localhost"
@@ -44,6 +47,17 @@ LOGIN_ROLES = tuple(name for name, login in ROLES if login)
 
 APPLICATION_NAME = "bdc-portal-db-loader"
 
+# Set on every connection, so that a loader that ends abruptly (Ctrl+C, a crash, a lost
+# network) doesn't leave its transaction, and the release's lock, open on the server.
+#
+# While a statement runs or waits for a lock, the server checks this often that the client is
+# still connected, and ends the session if it isn't. A PostgreSQL server on Windows can't.
+CLIENT_CHECK_INTERVAL = "5s"
+# The server ends a session whose transaction is open but has had no statement for this long.
+# Steps work locally with a transaction open (load-term-closure reads the KG, the fast index
+# refresh computes in Python), so this must stay well above the longest such pause.
+IDLE_IN_TRANSACTION_TIMEOUT = "10min"
+
 
 @dataclass(frozen=True)
 class ConnectionSettings:
@@ -55,15 +69,22 @@ class ConnectionSettings:
     password: str | None = DEFAULT_PASSWORD
 
     def connect(self, dbname: str, *, autocommit: bool = False) -> psycopg.Connection:
-        return psycopg.connect(
+        conn = psycopg.connect(
             host=self.host,
             port=self.port,
             user=self.user,
             password=self.password,
             dbname=dbname,
-            autocommit=autocommit,
+            autocommit=True,  # so that a rollback doesn't undo the session settings
             application_name=APPLICATION_NAME,
         )
+        try:
+            _limit_abandoned_session(conn)
+            conn.autocommit = autocommit
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def as_user(self, user: str, password: str | None) -> ConnectionSettings:
         return replace(self, user=user, password=password)
@@ -71,3 +92,13 @@ class ConnectionSettings:
     def describe(self) -> str:
         """For logs: never includes the password."""
         return f"{self.user}@{self.host}:{self.port}"
+
+
+def _limit_abandoned_session(conn: psycopg.Connection) -> None:
+    """Have the server end this session if the loader goes away. conn must be in autocommit mode."""
+    set_session = "SELECT set_config(%s, %s, false)"
+    conn.execute(set_session, ("idle_in_transaction_session_timeout", IDLE_IN_TRANSACTION_TIMEOUT))
+    try:
+        conn.execute(set_session, ("client_connection_check_interval", CLIENT_CHECK_INTERVAL))
+    except psycopg.errors.InvalidParameterValue as e:  # the server's platform can't check, e.g. Windows
+        log.debug("client_connection_check_interval not set: %s", str(e).strip().splitlines()[0])

@@ -90,7 +90,9 @@ Guards (`CHECK_PUBLISHED`), because nothing proves 01 ran: the release must have
 `public_summary` rows, and its terms must equal the single-term `public_summary` rows. The
 first catches "01 never ran" and a `load-participant` since (which drops the partitions);
 the second an event load that changed the terms. An event load that changes events without
-changing the set of terms isn't detected; the fingerprint 02 logs then differs from 01's.
+changing the set of terms isn't detected; the fingerprint 02 logs then differs from 01's. Nor is a
+`load-term-closure` run since 01, and that doesn't change the fingerprint either (see
+[term-closure-loading-dev.md](term-closure-loading-dev.md#how-processing-uses-it)).
 
 Then, in `bdc_dp_metadata`, one transaction: `lock_timeout`, `synthetic.payload`,
 `REFRESH_CATALOG`, and the file's closing SELECT. 02 is re-runnable (its inserts are

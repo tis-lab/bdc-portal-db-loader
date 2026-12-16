@@ -25,8 +25,8 @@ after 01 and 02 to see their results). Developer details: [processing-dev.md](pr
 
 ## Before you start
 
-1. The release is loaded: `load-all --release <folder>` (participants, events and the
-   development-only release checks). The commands don't change any of that: step 01 checks
+1. The release is loaded: `load-all --release <folder>` (participants, events, the term closure
+   and the development-only release checks). The commands don't change any of that: step 01 checks
    that participants, attributes, events and release checks are the same afterwards and
    rolls back otherwise.
 2. You have the **noise key**: the middleware's synthetic noise key, at least 32 characters.
@@ -36,7 +36,7 @@ after 01 and 02 to see their results). Developer details: [processing-dev.md](pr
    once, before asking anything. For a local demo any 32+ characters work, but the counts
    then differ from the middleware's.
 3. The release has at most `--max-terms` terms (concepts with events, default 100, at most
-   500). V1 has 36; **V2 has 271**, so V2 needs `--max-terms 271` or more.
+   500). V1 has 36; **V2 and V3 have 271**, so they need `--max-terms 271` or more.
 
 ## Running them
 
@@ -80,7 +80,8 @@ demographics and statuses are known values, no term spans two classes, and there
 more than `--max-terms` terms. Then, in one transaction:
 
 - adds a self-edge to `hm.term_closure` for every concept with events (existing edges, from
-  `load-term-closure`, stay);
+  [`load-term-closure`](term-closure-loading.md), stay). Run step 01 again whenever the closure
+  has been reloaded;
 - rebuilds `hm.term_member` (who has each term, per status rule) and `hm.group_range`;
 - rebuilds `hm.public_summary`: an overview row, a row per term and a row per pair of terms,
   each with a noised count (fewer than 10 participants: `BELOW_MIN_COUNT`; a count that would
@@ -102,8 +103,10 @@ labels, descriptions and release settings are kept; a new `catalog.release` row 
   run step 01 again.
 
 Study titles come from ResearchStudy files in the release folder
-(`<study>/harmonized/*ResearchStudy*.jsonl`). Without one (the current releases), a
-study's title is `Synthetic study: <id>`. The fingerprint it prints should
+(`<study>/harmonized/*ResearchStudy*.jsonl`). A record is used when its `id` is the
+study's id in the database, which is the study's folder name. Otherwise the study's title is
+`Synthetic study: <id>`: so far in every release, as V1 and V2 have no such files and V3's
+have dbGaP ids (`phs000280`), not folder names (`SYNTHETIC.ARIC`). The fingerprint it prints should
 equal step 01's.
 
 ### process-03-verify-index

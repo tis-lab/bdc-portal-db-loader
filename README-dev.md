@@ -51,6 +51,7 @@ src/bdc_portal_db_loader/
     drug_exposure.py   load-drug-exposure: DrugExposure SQL (HEAD_SQL)
     measurement_observation.py  load-measurement-observation: MeasurementObservation SQL (HEAD_SQL)
     procedure.py       load-procedure: Procedure SQL (HEAD_SQL), from the model (no procedure_event.sql)
+    term_closure.py    load-term-closure: hm.term_closure from a Monarch KG release (DuckDB)
     release_check.py   load-checks (development only): every release check recorded as passed
     load_all.py        load-all: the loads above, in order, stopping at the first failure; run_steps()
   process/             process-*: db/sql/synthetic 01-04 (see docs/processing-dev.md)
@@ -91,8 +92,10 @@ tests/
 | Later loads | Add to the release; rerunning a class replaces that class's rows | The event loads (Condition, DrugExposure, MeasurementObservation, Procedure) delete the release's rows of their class, then load; see "Event loads" |
 | Atomicity | A load is all-or-nothing for the release, but rejected records don't roll it back | One transaction; each batch in a savepoint; a failed batch is retried row by row; rejected rows are logged and skipped |
 | Concurrency | (Added) Two loads of one release must not mix | Transaction-scoped advisory lock per release; the second load fails at once |
+| Abandoned sessions | (Added) A loader that ends abruptly must not leave its transaction and locks open on the server | `ConnectionSettings.connect()` sets `client_connection_check_interval` (5s; skipped where the server's platform doesn't support it, e.g. Windows) and `idle_in_transaction_session_timeout` (10min) on every connection, for that session only. Both are constants in `settings.py` |
 | Data validation | None; log failing records | Raw lines are sent as text; SQL casts them to jsonb and to column types; whatever the database rejects (including lines that aren't JSON) is logged |
 | Logs | Kept across runs; one folder per run; organized by schema | `logs/<UTC time>_<command>/<database>/<schema>/<table>.failed.jsonl`, plus `run.log` and `summary.json` |
+| Term closure | Relations between the release's event concepts, from a pinned Monarch KG release | `load-term-closure`: the KG's DuckDB file is read in place from Python (PostgreSQL can't read it); see "load-term-closure" |
 | Other classes | Stub commands now, implemented later | `load-person`, `load-visit`, `load-observation`, `load-sdoh-observation`; same options as load-participant; exit code 2 |
 | catalog schema | Deferred for real releases | No load writes to `bdc_dp_metadata`. For synthetic data, `process-02-refresh-catalog` fills `catalog.release` (status `loading`), `study`, `term`, `term_closure` and `term_availability` |
 | Locked-down environment | No tables may be created except the ones the schema scripts define; temporary tables are allowed | The loaders create no tables. Release partitions are created only through `hm.create_release_partitions()`, which is part of the schema; creating partitions this way is confirmed to be allowed. Nothing uses temporary tables yet: the `TEMPORARY` grant for `rebuild_job` is being added upstream (see "Open items") |
@@ -313,6 +316,17 @@ Differences from the SQL files, all from reading files in batches instead of a w
 
 Identical copies keep the first file's name: studies and files are read in name order.
 
+## load-term-closure (`loaders/term_closure.py`)
+
+Full details: [docs/term-closure-loading-dev.md](docs/term-closure-loading-dev.md); for users:
+[docs/term-closure-loading.md](docs/term-closure-loading.md).
+
+Reads the release's concepts from `hm.event`, finds the pairs of them that the Monarch KG's closure
+relates (DuckDB, over HTTPS or from a local file), and replaces the release's `hm.term_closure` rows
+with those pairs plus a self row per concept. Only event concepts are used, so process-01's terms
+stay the release's own; pairs across classes are dropped, because process-01 refuses a term that
+spans classes. The default KG is a dated release (`DEFAULT_KG`), changed by a commit.
+
 ## load-checks (`loaders/release_check.py`) — development only
 
 Ports `db/sql/release_check_pass_all.sql`: one `INSERT ... ON CONFLICT DO UPDATE` writes a
@@ -341,12 +355,12 @@ not implemented; they depend on the derived tables' build step (see Open items).
 ## load-all (`loaders/load_all.py`)
 
 Runs `load_participants()`, then `load_events()` for each of `EVENT_STEPS` (Condition,
-DrugExposure, MeasurementObservation, Procedure), then `record_checks_passed()` unless
-`include_checks=False`. `STEPS` lists the command names in order.
+DrugExposure, MeasurementObservation, Procedure), then `load_term_closure()` unless `kg=None`, then
+`record_checks_passed()` unless `include_checks=False`. `STEPS` lists the command names in order.
 
 - Order: participants first, because it starts the release over and the others look up
-  ordinals; checks last, after the data they would describe. The event loads don't depend on
-  each other.
+  ordinals; the term closure after the event loads, because it reads their concepts; checks last,
+  after the data they would describe. The event loads don't depend on each other.
 - Transactions: none of its own. Each step commits as when run alone, so a failure leaves
   the earlier steps committed. One transaction around everything would need each loader to
   take a connection from outside; not done, since rerunning load-all already repairs a
@@ -429,7 +443,8 @@ uv run pytest
     within and across batches), `test_load_drug_exposure` (an id shared with a Condition,
     reruns replacing only their class), `test_load_measurement_observation` (value columns),
     `test_load_procedure`.
-  - `test_load_checks`, `test_load_all`, `test_truncate` (both roles).
+  - `test_load_term_closure`, `test_load_checks`, `test_load_all`, `test_truncate` (both roles).
+  - `test_connections_limit_abandoned_sessions`: the session settings `connect()` makes.
   - Processing: the commands against the SQL files on V1 (every row and the handoff);
     `test_refresh_index_fast_matches_the_sql_file` on generated releases reaching every
     branch; refusals; independence and order of the steps; `process-refresh` and
